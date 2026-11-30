@@ -89,45 +89,37 @@ jobs:
           "PATH=$env:VCPKG_ROOT\installed\x64-windows\bin;C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
 
       - name: Clippy (full-stack, all targets)
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-          cargo clippy --features full-stack --all-targets -- -D warnings > "$env:RUNNER_TEMP\clippy.log" 2>&1
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            Get-Content "$env:RUNNER_TEMP\clippy.log" -Tail 30 | ForEach-Object { "::error::$_" }
-          }
-          exit $code
+          set -o pipefail
+          cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
+          status=$?
+          if [ $status -ne 0 ]; then
+            tail -n 30 "$RUNNER_TEMP/clippy.log" | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit $status
 
       - name: Test matrix
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $log = "$env:RUNNER_TEMP\test-matrix.log"
-          $failed = $false
-          foreach ($command in @(
-            { cargo check 2>&1 },
-            { cargo test --lib 2>&1 },
-            { cargo test --lib --features audio 2>&1 },
-            { cargo test --lib --features vulkan 2>&1 },
-            { cargo check --features ffmpeg 2>&1 },
-            { cargo test --lib --features "ffmpeg audio" 2>&1 },
-            { cargo test --lib --features full-stack 2>&1 },
-            { cargo check --features full-stack --examples 2>&1 },
-            { cargo test --features full-stack --test playback_integration 2>&1 }
-          )) {
-            $output = & $command
-            if ($LASTEXITCODE -ne 0) { $failed = $true }
-            $output | Tee-Object -FilePath $log -Append
-          }
-          if ($failed) {
-            Select-String -Path $log -Pattern "FAILED|panicked at" |
-              Select-Object -Last 10 | ForEach-Object { "::error::$($_.Line.Trim())" }
-            Get-Content $log -Tail 12 | ForEach-Object { "::error::$($_.Line.Trim())" }
+          set -o pipefail
+          log="$RUNNER_TEMP/test-matrix.log"
+          : > "$log"
+          failed=0
+          cargo check 2>&1 | tee -a "$log" || failed=1
+          cargo test --lib 2>&1 | tee -a "$log" || failed=1
+          cargo test --lib --features audio 2>&1 | tee -a "$log" || failed=1
+          cargo test --lib --features vulkan 2>&1 | tee -a "$log" || failed=1
+          cargo check --features ffmpeg 2>&1 | tee -a "$log" || failed=1
+          cargo test --lib --features "ffmpeg audio" 2>&1 | tee -a "$log" || failed=1
+          cargo test --lib --features full-stack 2>&1 | tee -a "$log" || failed=1
+          cargo check --features full-stack --examples 2>&1 | tee -a "$log" || failed=1
+          cargo test --features full-stack --test playback_integration 2>&1 | tee -a "$log" || failed=1
+          if [ $failed -ne 0 ]; then
+            grep -E "FAILED|panicked at" "$log" | tail -n 10 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 12 "$log" | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
-          }
+          fi
 
       - name: Doctor
         shell: pwsh
