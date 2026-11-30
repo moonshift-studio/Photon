@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed
+            C:\vcpkg\downloads
+          key: vcpkg-ffmpeg-x64-windows-v1
+
+      - name: Install FFmpeg (vcpkg)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build
+
+      - name: Install LLVM and pkg-config
+        shell: pwsh
+        run: |
+          choco install llvm pkgconfiglite -y --no-progress
+
+      - name: Export environment
+        shell: pwsh
+        run: |
+          . .\scripts\dev-env.ps1
+          "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$env:LIBCLANG_PATH" >> $env:GITHUB_ENV
+          "PATH=$env:PATH" >> $env:GITHUB_ENV
+
+      - name: Clippy (full-stack, all targets)
+        shell: pwsh
+        run: cargo clippy --features full-stack --all-targets -- -D warnings
+
+      - name: Test matrix
+        shell: pwsh
+        run: |
+          cargo check
+          cargo test --lib
+          cargo test --lib --features audio
+          cargo test --lib --features vulkan
+          cargo check --features ffmpeg
+          cargo test --lib --features "ffmpeg audio"
+          cargo test --lib --features full-stack
+          cargo check --features full-stack --examples
+          cargo test --features full-stack --test playback_integration
+
+      - name: Doctor
+        shell: pwsh
+        run: cargo run --features full-stack -- --doctor
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The vulkan/windowed paths are Windows-specific; this job guards the
+      # feature-independent code (engine core, events, offscreen converter)
+      # against accidental platform assumptions.
+      - name: Clippy (default features, all targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check (default features, all targets)
+        run: cargo check --all-targets
+
+      - name: Tests (default features)
+        run: cargo test --lib

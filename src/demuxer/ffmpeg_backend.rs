@@ -1,4 +1,4 @@
-use std::{i64, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use ffmpeg_next as ffmpeg;
@@ -326,7 +326,7 @@ fn probe_media_info(input: &ffmpeg::format::context::Input, source_uri: &str) ->
             ffmpeg::media::Type::Video if video.is_none() => {
                 let (width, height) = unsafe {
                     let raw = parameters.as_ptr();
-                    (i32::from((*raw).width.max(0)) as u32, i32::from((*raw).height.max(0)) as u32)
+                    ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
                 };
                 let frame_rate = rational_to_fps(stream.avg_frame_rate())
                     .or_else(|| rational_to_fps(stream.rate()));
@@ -343,9 +343,9 @@ fn probe_media_info(input: &ffmpeg::format::context::Input, source_uri: &str) ->
                 let (sample_rate, channels) = unsafe {
                     let raw = parameters.as_ptr();
                     (
-                        i32::from((*raw).sample_rate.max(0)) as u32,
+                        (*raw).sample_rate.max(0) as u32,
                         // FFmpeg 7+ replaced `channels` with `ch_layout.nb_channels`.
-                        i32::from((*raw).ch_layout.nb_channels.max(0)) as u16,
+                        (*raw).ch_layout.nb_channels.max(0) as u16,
                     )
                 };
 

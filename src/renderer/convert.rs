@@ -179,8 +179,7 @@ impl RgbaConverter {
         let threads = std::thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1)
-            .min(8)
-            .max(1);
+            .clamp(1, 8);
         let use_threads = threads > 1 && scaled_height >= threads * 2;
 
         let color_space = frame.color_space;
@@ -251,8 +250,8 @@ impl RgbaConverter {
                 (VideoPlanes::Yuv420p { y, u, v }, ScalingMode::Bilinear) => {
                     convert_rows_yuv420p_bilinear(
                         video_rows, pitch, scaled_width, offset_x, y, u, v, columns, 0,
-                        scaled_height as usize, src_width, src_height, scaler_scaled_height,
-                        color_space, color_range, order,
+                        scaled_height, src_width, src_height, scaler_scaled_height, color_space,
+                        color_range, order,
                     )
                 }
                 (VideoPlanes::Nv12 { y, uv }, ScalingMode::Nearest) => convert_rows_nv12(
@@ -260,9 +259,8 @@ impl RgbaConverter {
                     color_space, color_range, order,
                 ),
                 (VideoPlanes::Nv12 { y, uv }, ScalingMode::Bilinear) => convert_rows_nv12_bilinear(
-                    video_rows, pitch, scaled_width, offset_x, y, uv, columns, 0,
-                    scaled_height as usize, src_width, src_height, scaler_scaled_height,
-                    color_space, color_range, order,
+                    video_rows, pitch, scaled_width, offset_x, y, uv, columns, 0, scaled_height,
+                    src_width, src_height, scaler_scaled_height, color_space, color_range, order,
                 ),
             }
         }
@@ -614,8 +612,8 @@ fn convert_rows_yuv420p_bilinear(
     color_range: crate::core::ColorRange,
     order: ChannelOrder,
 ) {
-    let chroma_width = (src_width as usize + 1) / 2;
-    let chroma_height = (src_height as usize + 1) / 2;
+    let chroma_width = src_width.div_ceil(2) as usize;
+    let chroma_height = src_height.div_ceil(2) as usize;
 
     for (row, chunk_row) in (first_row..first_row + rows).enumerate() {
         let (y0, wy, cy0, cwy) =
@@ -701,8 +699,8 @@ fn convert_rows_nv12_bilinear(
     color_range: crate::core::ColorRange,
     order: ChannelOrder,
 ) {
-    let chroma_width = (src_width as usize + 1) / 2;
-    let chroma_height = (src_height as usize + 1) / 2;
+    let chroma_width = src_width.div_ceil(2) as usize;
+    let chroma_height = src_height.div_ceil(2) as usize;
 
     for (row, chunk_row) in (first_row..first_row + rows).enumerate() {
         let (y0, wy, cy0, cwy) =

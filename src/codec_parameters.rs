@@ -77,7 +77,7 @@ impl ParametersSlot {
     /// Stores parameters for `key`, pruning entries belonging to other
     /// sources.
     pub fn publish(&self, key: StreamKey, parameters: StreamParameters) {
-        let Ok(mut streams) = self.lock() else {
+        let Some(mut streams) = self.lock() else {
             return;
         };
 
@@ -87,11 +87,13 @@ impl ParametersSlot {
 
     /// Returns the parameters for `key`, if the demuxer published them.
     pub fn lookup(&self, key: &StreamKey) -> Option<StreamParameters> {
-        self.lock().ok()?.get(key).cloned()
+        self.lock()?.get(key).cloned()
     }
 
-    fn lock(&self) -> std::result::Result<std::sync::MutexGuard<'_, HashMap<StreamKey, StreamParameters>>, std::sync::PoisonError<std::sync::MutexGuard<'_, HashMap<StreamKey, StreamParameters>>>> {
-        self.0.lock()
+    fn lock(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, HashMap<StreamKey, StreamParameters>>> {
+        self.0.lock().ok()
     }
 }
 

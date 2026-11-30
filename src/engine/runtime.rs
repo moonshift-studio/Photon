@@ -855,14 +855,40 @@ fn spawn_worker(
 ) -> Result<JoinHandle<Result<()>>> {
     thread::Builder::new()
         .name(worker.to_string())
-        .spawn(f)
+        .spawn(move || {
+            // A panicking worker would otherwise die silently mid-playback;
+            // convert the panic into an error so it is visible at join time
+            // (and, for event-wired workers, as a live WorkerError event).
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                Ok(result) => result,
+                Err(payload) => Err(worker_panic_error(worker, payload)),
+            }
+        })
         .map_err(|err| EngineError::ThreadSpawn {
             worker,
             reason: err.to_string(),
         })
 }
 
-/// Spawns a worker that reports mid-playback failures as
+fn worker_panic_error(
+    worker: &'static str,
+    payload: Box<dyn std::any::Any + Send>,
+) -> EngineError {
+    let message = if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic payload".to_string()
+    };
+
+    EngineError::WorkerFailed {
+        worker,
+        reason: format!("panicked: {message}"),
+    }
+}
+
+/// Spawns a worker that reports mid-playback failures - including panics - as
 /// [`PlaybackEvent::WorkerError`] before propagating the error for join-time
 /// collection.
 fn spawn_worker_with_events(
@@ -871,15 +897,20 @@ fn spawn_worker_with_events(
     f: impl FnOnce() -> Result<()> + Send + 'static,
 ) -> Result<JoinHandle<Result<()>>> {
     let event_tx = events.clone();
-    spawn_worker(worker, move || match f() {
-        Ok(()) => Ok(()),
-        Err(err) => {
+    spawn_worker(worker, move || {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(result) => result,
+            Err(payload) => Err(worker_panic_error(worker, payload)),
+        };
+
+        if let Err(err) = &result {
             let _ = event_tx.send(PlaybackEvent::WorkerError {
                 worker,
                 message: err.to_string(),
             });
-            Err(err)
         }
+
+        result
     })
 }
 
@@ -1687,10 +1718,76 @@ fn runtime_flags_buffering_on_frame_stalls() {
 
     runtime.shutdown().expect("shutdown should be clean");
 }
-#[test]
+    #[test]
     fn runtime_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<EngineRuntime>();
+    }
+
+    #[test]
+    fn worker_panics_emit_worker_error_events() {
+        /// Panics immediately when the pipeline starts.
+        struct PanicDemuxer;
+
+        impl DemuxerWorker for PanicDemuxer {
+            fn run(
+                self: Box<Self>,
+                _control_rx: Receiver<DemuxControl>,
+                _packet_tx: Sender<DemuxedPacket>,
+                _event_sink: EventSink,
+            ) -> Result<()> {
+                panic!("boom in demuxer");
+            }
+        }
+
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        let mut runtime = EngineRuntime::spawn(
+            clock,
+            PipelineBackends {
+                demuxer: Box::new(PanicDemuxer),
+                video_decoder: Box::new(NoopVideoDecoder),
+                audio_decoder: Box::new(NoopAudioDecoder),
+                subtitle_decoder: Box::new(NoopSubtitleDecoder),
+                audio_sink: Box::new(NullAudioSink),
+                renderer: Box::new(NullRenderer),
+            },
+            RuntimeConfig {
+                engine_tick_wait: Duration::from_millis(2),
+                renderer_idle_wait: Duration::from_millis(2),
+                audio_sink_idle_wait: Duration::from_millis(2),
+                ..RuntimeConfig::default()
+            },
+        )
+        .expect("runtime should spawn");
+
+        let events = runtime.subscribe();
+        let mut got_worker_error = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while got_worker_error.is_none() && std::time::Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlaybackEvent::WorkerError { worker, message }) => {
+                    got_worker_error = Some((worker, message));
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+
+        let (worker, message) =
+            got_worker_error.expect("worker panic should surface as a WorkerError event");
+        assert_eq!(worker, "demux-worker");
+        assert!(message.contains("panicked"), "{message}");
+        assert!(message.contains("boom in demuxer"), "{message}");
+
+        // Shutdown must not hang and must report the failed worker.
+        let shutdown_result = runtime.shutdown();
+        assert!(
+            shutdown_result
+                .err()
+                .map(|err| err.to_string().contains("demux-worker"))
+                .unwrap_or(false),
+            "shutdown should report the panicked worker"
+        );
     }
 
     #[test]

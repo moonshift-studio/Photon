@@ -6,6 +6,7 @@ rust-version = "1.85"
 description = "Modular media playback engine: FFmpeg demux/decode, CPAL audio output, and Vulkan windowed present, with an event-driven control surface for building video players."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/moonshift-studio/Photon"
 keywords = ["video", "media", "playback", "ffmpeg", "vulkan"]
 categories = ["multimedia::multimedia", "multimedia::video"]
 

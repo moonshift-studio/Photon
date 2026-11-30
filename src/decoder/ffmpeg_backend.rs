@@ -387,7 +387,7 @@ impl VideoStreamDecoderState {
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
                     let output_frame =
-                        self.to_decoded_frame(&decoded, packet, convert_to_yuv420p)?;
+                        self.build_decoded_frame(&decoded, packet, convert_to_yuv420p)?;
                     frame_tx
                         .send(output_frame)
                         .map_err(|_| EngineError::ChannelDisconnected {
@@ -408,7 +408,7 @@ impl VideoStreamDecoderState {
         }
     }
 
-    fn to_decoded_frame(
+    fn build_decoded_frame(
         &mut self,
         frame: &ffmpeg::frame::Video,
         packet: &DemuxedPacket,
@@ -512,8 +512,15 @@ struct AudioStreamDecoderState {
     target_sample_rate: Option<u32>,
     target_channels: Option<u16>,
     resampler: Option<ffmpeg::software::resampling::context::Context>,
-    resampler_input: Option<(ffmpeg::format::Sample, u64, u32, u16)>,
+    resampler_input: Option<ResamplerSignature>,
 }
+
+/// Resampler cache key: `(source format, raw layout bits, rate, channels)`
+/// paired with the `(target format, layout bits, rate, channels)`.
+type ResamplerSignature = (
+    (ffmpeg::format::Sample, u64, u32, u16),
+    (ffmpeg::format::Sample, u64, u32, u16),
+);
 
 impl AudioStreamDecoderState {
     fn open(
@@ -632,7 +639,16 @@ impl AudioStreamDecoderState {
         loop {
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
-                    let output_frame = self.to_decoded_audio_frame(&decoded, packet)?;
+                    // Some decoders emit frames with an unspecified channel
+                    // layout; swr rejects the mismatch with the conversion
+                    // context, so normalize the frame before resampling.
+                    if decoded.channel_layout().bits() == 0 && decoded.channels() > 0 {
+                        decoded.set_channel_layout(ffmpeg::ChannelLayout::default(i32::from(
+                            decoded.channels(),
+                        )));
+                    }
+
+                    let output_frame = self.build_decoded_audio_frame(&decoded, packet)?;
                     frame_tx
                         .send(output_frame)
                         .map_err(|_| EngineError::ChannelDisconnected {
@@ -653,7 +669,7 @@ impl AudioStreamDecoderState {
         }
     }
 
-    fn to_decoded_audio_frame(
+    fn build_decoded_audio_frame(
         &mut self,
         frame: &ffmpeg::frame::Audio,
         packet: &DemuxedPacket,
@@ -727,10 +743,16 @@ impl AudioStreamDecoderState {
             _ => source_layout,
         };
 
+        // Cache key must cover the RAW SOURCE configuration too: some
+        // decoders emit frames whose layout flips between explicit and
+        // unspecified (which normalization hides), and swr rejects reused
+        // contexts on input change ("Input changed").
+        let raw_layout_bits = frame.channel_layout().bits();
+        let source_signature = (source_format, raw_layout_bits, source_rate, source_channels);
         let target_signature = (target_format, target_layout.bits(), target_rate, target_channels);
         let requires_recreate = self
             .resampler_input
-            .map(|cached| cached != target_signature)
+            .map(|cached| cached != (source_signature, target_signature))
             .unwrap_or(true);
 
         if requires_recreate {
@@ -749,7 +771,7 @@ impl AudioStreamDecoderState {
                 ))
             })?;
             self.resampler = Some(resampler);
-            self.resampler_input = Some(target_signature);
+            self.resampler_input = Some((source_signature, target_signature));
         }
 
         let Some(resampler) = self.resampler.as_mut() else {

@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
             return run_cli(&binary_name, source_uri);
         }
 
-        return media_playback_engine::player::run_windowed(source_uri);
+        media_playback_engine::player::run_windowed(source_uri)
     }
 
     #[cfg(all(feature = "ffmpeg", feature = "audio", not(feature = "vulkan")))]
@@ -232,14 +232,43 @@ fn run_doctor(binary_name: &str) {
         ));
     }
 
+    #[cfg(feature = "vulkan")]
+    let vulkan_loader_ready = {
+        let loaded = || -> std::result::Result<(), String> {
+            unsafe { ash::Entry::load() }
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        };
+
+        let ok = loaded().is_ok();
+        if ok {
+            checks.push(DoctorCheck::pass(
+                "vulkan loader",
+                "vulkan-1.dll loaded successfully".to_string(),
+            ));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "vulkan loader",
+                "could not load vulkan-1.dll (install a Vulkan runtime or GPU driver)"
+                    .to_string(),
+            ));
+        }
+        ok
+    };
+
     for check in &checks {
         let status = if check.ok { "OK" } else { "MISSING" };
         println!("[{status}] {}: {}", check.name, check.detail);
     }
 
-    let ready = pkg_config_version.is_some()
+    let ffmpeg_ready = pkg_config_version.is_some()
         && (!pkg_config_hits.is_empty() || !vcpkg_hits.is_empty())
         && libclang_path.is_some();
+
+    #[cfg(feature = "vulkan")]
+    let ready = ffmpeg_ready && vulkan_loader_ready;
+    #[cfg(not(feature = "vulkan"))]
+    let ready = ffmpeg_ready;
 
     if ready {
         println!("\nEnvironment looks ready for FFmpeg feature builds.");

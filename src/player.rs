@@ -249,7 +249,7 @@ impl WindowedApp {
         };
 
         let state = if self.playing { "playing" } else { "paused" };
-        let _ = window.set_title(&format!(
+        window.set_title(&format!(
             "Media Playback Engine | {state} | {} | {} frames",
             self.source, self.frames_presented
         ));

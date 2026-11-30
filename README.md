@@ -1,5 +1,7 @@
 # Media Playback Engine (Rust + Vulkan)
 
+[![CI](https://github.com/moonshift-studio/Photon/actions/workflows/ci.yml/badge.svg)](https://github.com/moonshift-studio/Photon/actions/workflows/ci.yml)
+
 Modular playback engine scaffold focused on explicit ownership, bounded channels, and feature-gated backends.
 
 ## Using as a dependency
@@ -60,11 +62,21 @@ Remaining planned work, in rough priority order:
 - **Hardware-accelerated decode** (NVDEC/D3D11VA): currently blocked — `ffmpeg-next` 9.x does not expose hwaccel contexts (`hw_device_ctx`, `get_format`); implementing it requires raw FFI against `AVCodecContext`.
 - **Buffering progress**: `pipeline_stats()` exposes queue depths for custom UIs; a richer progress model (prebuffer targets, byte-rate estimation) remains future work.
 
+## Docs note
+
+docs.rs builds this crate with default features (no FFmpeg), so the FFmpeg-gated API (decoders, demuxer, `codec_parameters`) does not appear there. Generate full docs locally:
+
+```powershell
+. .\scripts\dev-env.ps1
+cargo doc --features full-stack --open
+```
+
 ## Current capabilities
 
 - Engine runtime with explicit state transitions (`Idle`, `Loading`, `Playing`, `Paused`, `Seeking`) and an event channel (`StateChanged`, `Ended`, `Seeked`, `SourceInfo`, `LoadFailed`, `WorkerError`, `SubtitleCue`, `Buffering`)
 - FFmpeg demux/decode with probed media metadata (duration, resolution, fps, codec, streams) and fast backward keyframe seeking
 - **Single-open architecture**: the demuxer publishes per-stream codec parameters + time bases to a shared slot; decoders build contexts from it instead of reopening the source — one open per load, network-friendly
+- Worker panic isolation: panicking workers surface as live `WorkerError` events and are recorded at shutdown
 - 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR transfer characteristics (`Hdr10`/`Hlg`) are surfaced on frames as `color_transfer` metadata
 - Audio: CPAL output resampled to the device rate/channels, device enumeration + selection by name, volume/mute control, pause/seek flushing
 - Subtitles: text/ASS cues decoded and delivered as `SubtitleCue` events (bitmap cues are skipped)

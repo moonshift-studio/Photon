@@ -309,7 +309,7 @@ fn extract_raw_planes(frame: &RenderFrame) -> Vec<RawPlane> {
 
 fn plane_vk_format(pixel_format: VideoPixelFormat, plane_index: u8) -> Result<vk::Format> {
     match (pixel_format, plane_index) {
-        (VideoPixelFormat::Yuv420p, 0 | 1 | 2) => Ok(vk::Format::R8_UNORM),
+        (VideoPixelFormat::Yuv420p, 0..=2) => Ok(vk::Format::R8_UNORM),
         (VideoPixelFormat::Nv12, 0) => Ok(vk::Format::R8_UNORM),
         (VideoPixelFormat::Nv12, 1) => Ok(vk::Format::R8G8_UNORM),
         _ => Err(backend_error(format!(
@@ -340,6 +340,8 @@ fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize 
     }
 }
 
+// Canonical ITU matrix constants; trailing digits are kept for readability.
+#[allow(clippy::excessive_precision)]
 fn color_matrix_for(color_space: ColorSpace) -> [[f32; 4]; 4] {
     match color_space {
         ColorSpace::Bt601 => [

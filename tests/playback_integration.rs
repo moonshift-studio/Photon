@@ -256,3 +256,73 @@ fn subtitle_cues_decode_from_srt() {
 
     runtime.shutdown().expect("shutdown should be clean");
 }
+
+#[test]
+fn audio_only_playback_reaches_end() {
+    // Synthesize a 1s PCM16 mono WAV (48kHz) - no fixture needed.
+    let dir = std::env::temp_dir().join("mpe_wav_test");
+    std::fs::create_dir_all(&dir).expect("temp dir should be creatable");
+    let path = dir.join("tone.wav");
+
+    let (sample_rate, seconds, channels, bits) = (48_000_u32, 1_u32, 1_u16, 16_u16);
+    let data_len = sample_rate * seconds * u32::from(channels) * 2;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+    wav.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+    wav.extend_from_slice(&bits.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for _ in 0..(data_len / 2) {
+        wav.extend_from_slice(&[0_u8, 0_u8]);
+    }
+    std::fs::write(&path, &wav).expect("wav fixture should write");
+
+    let mut runtime = EngineBuilder::new()
+        .with_backends(PipelineBackends::ffmpeg_with_null_renderer())
+        .with_renderer(Box::new(NullRenderer))
+        .build()
+        .expect("engine runtime should spawn");
+
+    let events = runtime.subscribe();
+    runtime
+        .load(MediaSource::new(path.to_string_lossy().into_owned()))
+        .expect("wav source should load");
+    runtime.play().expect("play should succeed");
+
+    let (mut got_source_info, mut got_ended) = (false, false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !(got_source_info && got_ended) {
+        match events.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(PlaybackEvent::SourceInfo(info)) => {
+                got_source_info = true;
+                assert!(
+                    info.video.is_none(),
+                    "audio-only source should have no video stream"
+                );
+                let audio = info.audio.expect("audio stream should be probed");
+                assert_eq!(audio.sample_rate, 48_000);
+                assert_eq!(audio.channels, 1);
+                assert_eq!(info.duration_micros, Some(1_000_000));
+            }
+            Ok(PlaybackEvent::Ended) => got_ended = true,
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+
+    assert!(got_source_info, "SourceInfo should arrive after load");
+    assert!(got_ended, "audio-only source should reach EOF");
+    assert!(
+        runtime.position().as_micros() > 0,
+        "position should advance past load"
+    );
+
+    runtime.shutdown().expect("shutdown should be clean");
+}

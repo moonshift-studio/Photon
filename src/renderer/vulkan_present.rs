@@ -73,10 +73,6 @@ fn channel_order_for(format: vk::Format) -> ChannelOrder {
     }
 }
 
-/// Per-destination-column sampling positions for bilinear filtering:
-/// luma `(x0, wx)` and chroma `(cx0, cwx)` with fractional weights in
-/// `[0, 255]`.
-
 impl VulkanPresentRenderer {
     /// Creates a Vulkan swapchain presenter bound to `window` (Win32 only).
     ///
@@ -108,8 +104,7 @@ impl VulkanPresentRenderer {
             }
         }
 
-        let app_name = CStr::from_bytes_with_nul(b"media_playback_engine\0")
-            .expect("static application name is valid");
+        let app_name = c"media_playback_engine";
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
             .application_version(1)
