@@ -45,6 +45,10 @@ jobs:
       - name: Install FFmpeg (vcpkg)
         shell: pwsh
         run: |
+          # GitHub sets EAP=stop for pwsh; native stderr would otherwise
+          # terminate the script before failure diagnostics can run.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           $freeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
           "::notice::Free disk space before vcpkg install: ${freeGb}GB"
           $log = "$env:RUNNER_TEMP\vcpkg-install.log"
@@ -78,6 +82,8 @@ jobs:
       - name: Clippy (full-stack, all targets)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           cargo clippy --features full-stack --all-targets -- -D warnings > "$env:RUNNER_TEMP\clippy.log" 2>&1
           $code = $LASTEXITCODE
           if ($code -ne 0) {
@@ -88,21 +94,30 @@ jobs:
       - name: Test matrix
         shell: pwsh
         run: |
-          cargo check
-          cargo test --lib 2>&1 | Tee-Object -Variable log
-          if ($LASTEXITCODE -ne 0) {
-            $log | Select-String -Pattern "FAILED|panicked at|failures:" | ForEach-Object {
-              "::error::$($_.Line.Trim())"
-            }
-            exit $LASTEXITCODE
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = "$env:RUNNER_TEMP\test-matrix.log"
+          $failed = $false
+          foreach ($command in @(
+            { cargo check 2>&1 },
+            { cargo test --lib 2>&1 },
+            { cargo test --lib --features audio 2>&1 },
+            { cargo test --lib --features vulkan 2>&1 },
+            { cargo check --features ffmpeg 2>&1 },
+            { cargo test --lib --features "ffmpeg audio" 2>&1 },
+            { cargo test --lib --features full-stack 2>&1 },
+            { cargo check --features full-stack --examples 2>&1 },
+            { cargo test --features full-stack --test playback_integration 2>&1 }
+          )) {
+            $output = & $command
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+            $output | Tee-Object -FilePath $log -Append
           }
-          cargo test --lib --features audio
-          cargo test --lib --features vulkan
-          cargo check --features ffmpeg
-          cargo test --lib --features "ffmpeg audio"
-          cargo test --lib --features full-stack
-          cargo check --features full-stack --examples
-          cargo test --features full-stack --test playback_integration
+          if ($failed) {
+            Select-String -Path $log -Pattern "FAILED|panicked at" |
+              Select-Object -Last 10 | ForEach-Object { "::error::$($_.Line.Trim())" }
+            exit 1
+          }
 
       - name: Doctor
         shell: pwsh
