@@ -91,6 +91,9 @@ jobs:
       - name: Clippy (full-stack, all targets)
         shell: bash
         run: |
+          echo "::notice::shell=$BASH_VERSION"
+          echo "::notice::cargo=$(command -v cargo || echo MISSING)"
+          echo "::notice::PATH_head=$(echo "$PATH" | head -c 400)"
           set -o pipefail
           cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
           status=$?
