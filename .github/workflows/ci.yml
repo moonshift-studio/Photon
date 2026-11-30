@@ -109,7 +109,9 @@ jobs:
           set -o pipefail
           cargo test --lib 2>&1 | tee /tmp/test.log
           status=$?
-          grep -E "FAILED|panicked at" /tmp/test.log | while IFS= read -r line; do
-            echo "::error::$line"
-          done
+          if [ $status -ne 0 ]; then
+            tail -n 40 /tmp/test.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
           exit $status
