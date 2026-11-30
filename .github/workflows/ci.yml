@@ -65,7 +65,13 @@ jobs:
         shell: pwsh
         run: |
           cargo check
-          cargo test --lib
+          cargo test --lib 2>&1 | Tee-Object -Variable log
+          if ($LASTEXITCODE -ne 0) {
+            $log | Select-String -Pattern "FAILED|panicked at|failures:" | ForEach-Object {
+              "::error::$($_.Line.Trim())"
+            }
+            exit $LASTEXITCODE
+          }
           cargo test --lib --features audio
           cargo test --lib --features vulkan
           cargo check --features ffmpeg
@@ -99,4 +105,11 @@ jobs:
         run: cargo check --all-targets
 
       - name: Tests (default features)
-        run: cargo test --lib
+        run: |
+          set -o pipefail
+          cargo test --lib 2>&1 | tee /tmp/test.log
+          status=$?
+          grep -E "FAILED|panicked at" /tmp/test.log | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          exit $status
