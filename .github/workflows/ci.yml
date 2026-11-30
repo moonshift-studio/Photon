@@ -20,18 +20,27 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Cache vcpkg
+      - name: Cache vcpkg (clone, tools, installed tree)
         uses: actions/cache@v4
         with:
-          path: |
-            C:\vcpkg\installed
-            C:\vcpkg\downloads
-          key: vcpkg-ffmpeg-x64-windows-v1
+          path: ${{ runner.temp }}\vcpkg
+          key: vcpkg-ffmpeg-x64-windows-v2
+
+      - name: Set up vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgDir = "$env:RUNNER_TEMP\vcpkg"
+          if (-not (Test-Path "$vcpkgDir\vcpkg.exe")) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkgDir
+            & "$vcpkgDir\bootstrap-vcpkg.bat" -disableMetrics
+          }
+          "VCPKG_ROOT=$vcpkgDir" >> $env:GITHUB_ENV
 
       - name: Install FFmpeg (vcpkg)
         shell: pwsh
         run: |
           & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install LLVM and pkg-config
         shell: pwsh
@@ -45,7 +54,8 @@ jobs:
           "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
           "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" >> $env:GITHUB_ENV
           "LIBCLANG_PATH=$env:LIBCLANG_PATH" >> $env:GITHUB_ENV
-          "PATH=$env:PATH" >> $env:GITHUB_ENV
+          # Prepend the DLL search paths for cargo test runtime linking.
+          "PATH=$env:VCPKG_ROOT\installed\x64-windows\bin;C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
 
       - name: Clippy (full-stack, all targets)
         shell: pwsh
