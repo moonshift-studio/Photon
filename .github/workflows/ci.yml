@@ -25,6 +25,7 @@ jobs:
         with:
           path: ${{ runner.temp }}\vcpkg
           key: vcpkg-ffmpeg-x64-windows-v3-ba33ef1
+          save-always: true
 
       # Pinned to the same vcpkg revision used locally so the ports tree
       # resolves FFmpeg 9.1 (matching ffmpeg-sys-next 9.1 bindings).
@@ -76,7 +77,13 @@ jobs:
 
       - name: Clippy (full-stack, all targets)
         shell: pwsh
-        run: cargo clippy --features full-stack --all-targets -- -D warnings
+        run: |
+          cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 |
+            Tee-Object -FilePath "$env:RUNNER_TEMP\clippy.log"
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content "$env:RUNNER_TEMP\clippy.log" -Tail 30 | ForEach-Object { "::error::$_" }
+            exit 1
+          }
 
       - name: Test matrix
         shell: pwsh
