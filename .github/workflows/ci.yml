@@ -78,12 +78,12 @@ jobs:
       - name: Clippy (full-stack, all targets)
         shell: pwsh
         run: |
-          cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 |
-            Tee-Object -FilePath "$env:RUNNER_TEMP\clippy.log"
-          if ($LASTEXITCODE -ne 0) {
+          cargo clippy --features full-stack --all-targets -- -D warnings > "$env:RUNNER_TEMP\clippy.log" 2>&1
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
             Get-Content "$env:RUNNER_TEMP\clippy.log" -Tail 30 | ForEach-Object { "::error::$_" }
-            exit 1
           }
+          exit $code
 
       - name: Test matrix
         shell: pwsh
