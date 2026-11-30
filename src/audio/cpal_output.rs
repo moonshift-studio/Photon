@@ -1,0 +1,440 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_channel::{Receiver, Sender, bounded};
+
+use crate::{
+    clock::{AudioClockBridge, AudioClockConfig, MasterClock, QueuedAudioChunk},
+    decoder::DecodedAudioFrame,
+    error::{EngineError, Result},
+};
+
+use super::AudioFrameSink;
+
+/// Identifies an output device for selection and UI pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Lists output devices on the default host.
+pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|device| device.name().ok());
+
+    let mut devices = Vec::new();
+    for device in host
+        .output_devices()
+        .map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to enumerate output devices: {err}"),
+        })?
+    {
+        let name = device.name().map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to query output device name: {err}"),
+        })?;
+
+        devices.push(AudioDeviceInfo {
+            is_default: default_name.as_deref() == Some(name.as_str()),
+            name,
+        });
+    }
+
+    Ok(devices)
+}
+
+/// Resolves an output device by (case-insensitive) name; `None` selects the
+/// default device.
+fn resolve_output_device(device_name: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    let Some(wanted) = device_name else {
+        return host.default_output_device().ok_or_else(|| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: "no default output audio device available".to_string(),
+        });
+    };
+
+    let wanted_lower = wanted.to_lowercase();
+    for device in host
+        .output_devices()
+        .map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to enumerate output devices: {err}"),
+        })?
+    {
+        if device
+            .name()
+            .map(|name| name.to_lowercase() == wanted_lower)
+            .unwrap_or(false)
+        {
+            return Ok(device);
+        }
+    }
+
+    Err(EngineError::Backend {
+        component: "cpal-audio-output",
+        message: format!("output device '{wanted}' was not found"),
+    })
+}
+
+/// Queries a device's default stream configuration as `(sample_rate, channels)`.
+fn stream_config_for_device(device: &cpal::Device) -> Result<(u32, u16)> {
+    let supported = device
+        .default_output_config()
+        .map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to query default output config: {err}"),
+        })?;
+
+    Ok((supported.sample_rate().0, supported.channels()))
+}
+
+/// Resolves `(sample_rate, channels)` for a named (or default) output device.
+pub fn output_stream_config_for_device(device_name: Option<&str>) -> Result<(u32, u16)> {
+    let device = resolve_output_device(device_name)?;
+    stream_config_for_device(&device)
+}
+
+/// Queries the default output device's stream configuration.
+///
+/// Returned `(sample_rate, channels)` is what decoded audio should be
+/// resampled to so the sink accepts every chunk.
+pub fn default_output_stream_config() -> Result<(u32, u16)> {
+    output_stream_config_for_device(None)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CpalAudioOutputConfig {
+    pub queue_capacity: usize,
+    pub command_capacity: usize,
+}
+
+impl CpalAudioOutputConfig {
+    fn validate(self) -> Result<()> {
+        if self.queue_capacity == 0 {
+            return Err(EngineError::InvalidAudioConfig {
+                reason: "queue_capacity must be greater than zero",
+            });
+        }
+
+        if self.command_capacity == 0 {
+            return Err(EngineError::InvalidAudioConfig {
+                reason: "command_capacity must be greater than zero",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for CpalAudioOutputConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 256,
+            command_capacity: 64,
+        }
+    }
+}
+
+enum OutputCommand {
+    Push {
+        chunk: QueuedAudioChunk,
+        reply: Sender<Result<()>>,
+    },
+    Flush {
+        reply: Sender<Result<()>>,
+    },
+    Shutdown {
+        reply: Sender<Result<()>>,
+    },
+}
+
+pub struct CpalAudioOutputSink {
+    command_tx: Sender<OutputCommand>,
+    worker: Option<JoinHandle<Result<()>>>,
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+}
+
+impl CpalAudioOutputSink {
+    pub fn new_default_output(
+        clock: Arc<MasterClock>,
+        config: CpalAudioOutputConfig,
+    ) -> Result<Self> {
+        Self::new_on_device(None, clock, config)
+    }
+
+    /// Creates a sink on the named output device (case-insensitive); `None`
+    /// selects the system default. Decoded audio must be resampled to that
+    /// device's configuration, see
+    /// [`PipelineBackends::ffmpeg_with_cpal_audio_output_on_device`].
+    pub fn new_on_device(
+        device_name: Option<&str>,
+        clock: Arc<MasterClock>,
+        config: CpalAudioOutputConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let worker_volume = volume.clone();
+        let worker_muted = muted.clone();
+        let worker_device = device_name.map(str::to_string);
+
+        let (command_tx, command_rx) = bounded(config.command_capacity);
+        let worker = thread::Builder::new()
+            .name("cpal-audio-output-worker".to_string())
+            .spawn(move || {
+                run_cpal_audio_output_worker(
+                    clock,
+                    config,
+                    command_rx,
+                    worker_volume,
+                    worker_muted,
+                    worker_device,
+                )
+            })
+            .map_err(|err| EngineError::ThreadSpawn {
+                worker: "cpal-audio-output-worker",
+                reason: err.to_string(),
+            })?;
+
+        Ok(Self {
+            command_tx,
+            worker: Some(worker),
+            volume,
+            muted,
+        })
+    }
+
+    /// Sets output gain; clamped to `[0.0, 1.0]`.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    /// Mutes or unmutes output.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    fn push_chunk(&self, chunk: QueuedAudioChunk) -> Result<()> {
+        let (reply_tx, reply_rx) = bounded(1);
+        self.command_tx
+            .send(OutputCommand::Push {
+                chunk,
+                reply: reply_tx,
+            })
+            .map_err(|_| EngineError::ChannelDisconnected {
+                channel: "cpal output command channel",
+            })?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| EngineError::ChannelDisconnected {
+                channel: "cpal output response channel",
+            })?
+    }
+
+    fn flush_output(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = bounded(1);
+        self.command_tx
+            .send(OutputCommand::Flush { reply: reply_tx })
+            .map_err(|_| EngineError::ChannelDisconnected {
+                channel: "cpal output command channel",
+            })?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| EngineError::ChannelDisconnected {
+                channel: "cpal output response channel",
+            })?
+    }
+}
+
+impl AudioFrameSink for CpalAudioOutputSink {
+    fn push_audio_frame(&mut self, frame: DecodedAudioFrame) -> Result<()> {
+        self.push_chunk(QueuedAudioChunk {
+            pts: frame.pts,
+            sample_rate: frame.sample_rate,
+            channels: frame.channels,
+            samples: frame.samples,
+        })
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.set_volume(volume);
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.set_muted(muted);
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.flush_output()
+    }
+}
+
+impl Drop for CpalAudioOutputSink {
+    fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+
+        let (reply_tx, reply_rx) = bounded(1);
+        let _ = self
+            .command_tx
+            .send(OutputCommand::Shutdown { reply: reply_tx });
+        let _ = reply_rx.recv();
+
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("cpal audio output worker failed during drop: {err}");
+            }
+            Err(_) => {
+                eprintln!("cpal audio output worker panicked during drop");
+            }
+        }
+    }
+}
+
+fn run_cpal_audio_output_worker(
+    clock: Arc<MasterClock>,
+    config: CpalAudioOutputConfig,
+    command_rx: Receiver<OutputCommand>,
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+    device_name: Option<String>,
+) -> Result<()> {
+    let device = resolve_output_device(device_name.as_deref())?;
+    let supported_config = device
+        .default_output_config()
+        .map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to query default output config: {err}"),
+        })?;
+
+    if supported_config.sample_format() != cpal::SampleFormat::F32 {
+        return Err(EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!(
+                "unsupported output sample format {:?}; only F32 is currently supported",
+                supported_config.sample_format()
+            ),
+        });
+    }
+
+    let stream_config: cpal::StreamConfig = supported_config.into();
+    let bridge = AudioClockBridge::new(
+        clock,
+        AudioClockConfig::from_stream_config(&stream_config, config.queue_capacity),
+    )?;
+    let (mut ingress, callback) = bridge.split();
+    let mut render_callback = callback.into_cpal_callback();
+    let callback_volume = volume.clone();
+    let callback_muted = muted.clone();
+
+    let stream = device
+        .build_output_stream(
+            &stream_config,
+            move |data: &mut [f32], info| {
+                render_callback(data, info);
+                apply_output_gain(data, &callback_volume, &callback_muted);
+            },
+            move |err| {
+                eprintln!("cpal output stream error: {err}");
+            },
+            None,
+        )
+        .map_err(|err| EngineError::Backend {
+            component: "cpal-audio-output",
+            message: format!("failed to build output stream: {err}"),
+        })?;
+
+    stream.play().map_err(|err| EngineError::Backend {
+        component: "cpal-audio-output",
+        message: format!("failed to start output stream: {err}"),
+    })?;
+
+    let _stream = stream;
+
+    loop {
+        match command_rx.recv() {
+            Ok(OutputCommand::Push { chunk, reply }) => {
+                let _ = reply.send(ingress.push_chunk(chunk));
+            }
+            Ok(OutputCommand::Flush { reply }) => {
+                ingress.flush();
+                let _ = reply.send(Ok(()));
+            }
+            Ok(OutputCommand::Shutdown { reply }) => {
+                ingress.flush();
+                let _ = reply.send(Ok(()));
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Applies gain/mute to a rendered callback buffer without affecting the
+/// master clock.
+fn apply_output_gain(data: &mut [f32], volume: &AtomicU32, muted: &AtomicBool) {
+    if muted.load(Ordering::Acquire) {
+        data.fill(0.0);
+        return;
+    }
+
+    let gain = f32::from_bits(volume.load(Ordering::Acquire));
+    if gain >= 1.0 {
+        return;
+    }
+
+    for sample in data.iter_mut() {
+        *sample *= gain;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    use super::apply_output_gain;
+
+    #[test]
+    fn gain_scales_and_mutes() {
+        let volume = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let mut data = [1.0_f32, -0.5, 0.25];
+        apply_output_gain(&mut data, &volume, &muted);
+        assert!((data[0] - 0.5).abs() < 1e-6);
+        assert!((data[1] + 0.25).abs() < 1e-6);
+
+        muted.store(true, Ordering::SeqCst);
+        apply_output_gain(&mut data, &volume, &muted);
+        assert!(data.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn full_gain_is_a_noop() {
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let muted = Arc::new(AtomicBool::new(false));
+        let mut data = [0.1_f32, -0.2];
+        apply_output_gain(&mut data, &volume, &muted);
+        assert_eq!(data[0], 0.1);
+    }
+}

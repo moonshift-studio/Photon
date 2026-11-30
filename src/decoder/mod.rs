@@ -1,0 +1,322 @@
+use std::{sync::Arc, time::Duration};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+
+#[cfg(feature = "ffmpeg")]
+mod ffmpeg_backend;
+
+use crate::{
+    core::{Base, ColorRange, ColorSpace, ColorTransfer, HasBase, MediaTime, StreamKind, VideoPixelFormat},
+    demuxer::DemuxedPacket,
+    error::{EngineError, Result},
+};
+
+#[cfg(feature = "ffmpeg")]
+pub use ffmpeg_backend::{
+    FfmpegAudioDecoder, FfmpegAudioDecoderConfig, FfmpegSubtitleDecoder, FfmpegVideoDecoder,
+    FfmpegVideoDecoderConfig,
+};
+
+#[derive(Debug, Default)]
+pub struct NoopSubtitleDecoder;
+
+impl SubtitleDecoderWorker for NoopSubtitleDecoder {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        _event_sink: crate::events::EventSink,
+    ) -> Result<()> {
+        let _ = self;
+
+        loop {
+            match control_rx.try_recv() {
+                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
+                    let _ = reply_tx.send(Ok(()));
+                    continue;
+                }
+                Ok(DecoderControl::Shutdown) => return Ok(()),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    return Err(EngineError::ChannelDisconnected {
+                        channel: "subtitle decoder control channel",
+                    });
+                }
+            }
+
+            match packet_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoPlane {
+    pub bytes: Arc<[u8]>,
+    pub stride: usize,
+}
+
+impl VideoPlane {
+    pub fn from_bytes(bytes: Vec<u8>, stride: usize) -> Self {
+        Self {
+            bytes: Arc::from(bytes.into_boxed_slice()),
+            stride,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum VideoPlanes {
+    Yuv420p {
+        y: VideoPlane,
+        u: VideoPlane,
+        v: VideoPlane,
+    },
+    Nv12 {
+        y: VideoPlane,
+        uv: VideoPlane,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedVideoFrame {
+    pub base: Base,
+    pub stream_index: usize,
+    pub stream_kind: StreamKind,
+    pub pts: MediaTime,
+    pub duration: Option<Duration>,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: VideoPixelFormat,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+    /// Transfer characteristic; `Hdr10`/`Hlg` mark HDR sources.
+    pub color_transfer: ColorTransfer,
+    /// Pixel aspect ratio as `(numerator, denominator)`; `(1, 1)` when square.
+    pub sample_aspect_ratio: (u32, u32),
+    pub planes: VideoPlanes,
+}
+
+impl DecodedVideoFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        stream_index: usize,
+        pts: MediaTime,
+        duration: Option<Duration>,
+        width: u32,
+        height: u32,
+        pixel_format: VideoPixelFormat,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+        color_transfer: ColorTransfer,
+        sample_aspect_ratio: (u32, u32),
+        planes: VideoPlanes,
+    ) -> Self {
+        Self {
+            base: Base::new(),
+            stream_index,
+            stream_kind: StreamKind::Video,
+            pts,
+            duration,
+            width,
+            height,
+            pixel_format,
+            color_space,
+            color_range,
+            color_transfer,
+            sample_aspect_ratio,
+            planes,
+        }
+    }
+}
+
+impl HasBase for DecodedVideoFrame {
+    fn base(&self) -> &Base {
+        &self.base
+    }
+}
+
+pub trait VideoFrameSink: Send + Sync {
+    fn push_video_frame(&self, frame: DecodedVideoFrame) -> Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedAudioFrame {
+    pub base: Base,
+    pub stream_index: usize,
+    pub stream_kind: StreamKind,
+    pub pts: MediaTime,
+    pub duration: Option<Duration>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Arc<[f32]>,
+}
+
+impl DecodedAudioFrame {
+    pub fn new(
+        stream_index: usize,
+        pts: MediaTime,
+        duration: Option<Duration>,
+        sample_rate: u32,
+        channels: u16,
+        samples: Arc<[f32]>,
+    ) -> Result<Self> {
+        if sample_rate == 0 {
+            return Err(EngineError::InvalidAudioChunk {
+                reason: "sample_rate must be greater than zero".to_string(),
+            });
+        }
+
+        if channels == 0 {
+            return Err(EngineError::InvalidAudioChunk {
+                reason: "channels must be greater than zero".to_string(),
+            });
+        }
+
+        if samples.len() % channels as usize != 0 {
+            return Err(EngineError::InvalidAudioChunk {
+                reason: format!(
+                    "sample buffer len {} is not divisible by channels {}",
+                    samples.len(),
+                    channels
+                ),
+            });
+        }
+
+        Ok(Self {
+            base: Base::new(),
+            stream_index,
+            stream_kind: StreamKind::Audio,
+            pts,
+            duration,
+            sample_rate,
+            channels,
+            samples,
+        })
+    }
+
+    pub fn frames(&self) -> usize {
+        self.samples.len() / self.channels as usize
+    }
+}
+
+impl HasBase for DecodedAudioFrame {
+    fn base(&self) -> &Base {
+        &self.base
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DecoderControl {
+    SetSource { source_uri: Arc<str> },
+    Flush,
+    FlushAndSync { reply_tx: Sender<Result<()>> },
+    Shutdown,
+}
+
+pub trait VideoDecoderWorker: Send + 'static {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        frame_tx: Sender<DecodedVideoFrame>,
+    ) -> Result<()>;
+}
+
+pub trait AudioDecoderWorker: Send + 'static {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        frame_tx: Sender<DecodedAudioFrame>,
+    ) -> Result<()>;
+}
+
+/// Worker that decodes subtitle packets into text cues, publishing them via
+/// the runtime's event sink.
+pub trait SubtitleDecoderWorker: Send + 'static {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        event_sink: crate::events::EventSink,
+    ) -> Result<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopVideoDecoder;
+
+impl VideoDecoderWorker for NoopVideoDecoder {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        _frame_tx: Sender<DecodedVideoFrame>,
+    ) -> Result<()> {
+        let _ = self;
+
+        loop {
+            match control_rx.try_recv() {
+                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
+                    let _ = reply_tx.send(Ok(()));
+                    continue;
+                }
+                Ok(DecoderControl::Shutdown) => return Ok(()),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    return Err(EngineError::ChannelDisconnected {
+                        channel: "decoder control channel",
+                    });
+                }
+            }
+
+            match packet_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NoopAudioDecoder;
+
+impl AudioDecoderWorker for NoopAudioDecoder {
+    fn run(
+        self: Box<Self>,
+        packet_rx: Receiver<DemuxedPacket>,
+        control_rx: Receiver<DecoderControl>,
+        _frame_tx: Sender<DecodedAudioFrame>,
+    ) -> Result<()> {
+        let _ = self;
+
+        loop {
+            match control_rx.try_recv() {
+                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
+                    let _ = reply_tx.send(Ok(()));
+                    continue;
+                }
+                Ok(DecoderControl::Shutdown) => return Ok(()),
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    return Err(EngineError::ChannelDisconnected {
+                        channel: "audio decoder control channel",
+                    });
+                }
+            }
+
+            match packet_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+}
