@@ -24,14 +24,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\vcpkg
-          key: vcpkg-ffmpeg-x64-windows-v2
+          key: vcpkg-ffmpeg-x64-windows-v3-ba33ef1
 
+      # Pinned to the same vcpkg revision used locally so the ports tree
+      # resolves FFmpeg 9.1 (matching ffmpeg-sys-next 9.1 bindings).
       - name: Set up vcpkg
         shell: pwsh
         run: |
           $vcpkgDir = "$env:RUNNER_TEMP\vcpkg"
           if (-not (Test-Path "$vcpkgDir\vcpkg.exe")) {
-            git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkgDir
+            git init $vcpkgDir
+            git -C $vcpkgDir remote add origin https://github.com/microsoft/vcpkg.git
+            git -C $vcpkgDir fetch --depth 1 origin ba33ef1a2fb3c6519e819cd767bb8fd1677f1323
+            git -C $vcpkgDir checkout FETCH_HEAD
             & "$vcpkgDir\bootstrap-vcpkg.bat" -disableMetrics
           }
           "VCPKG_ROOT=$vcpkgDir" >> $env:GITHUB_ENV
@@ -39,8 +44,20 @@ jobs:
       - name: Install FFmpeg (vcpkg)
         shell: pwsh
         run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $freeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+          "::notice::Free disk space before vcpkg install: ${freeGb}GB"
+          $log = "$env:RUNNER_TEMP\vcpkg-install.log"
+          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $log -Tail 25 | ForEach-Object { "::error::$_" }
+            Get-ChildItem "$env:VCPKG_ROOT\buildtrees" -Recurse -Filter "*.log" -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1 | ForEach-Object {
+                Get-Content $_.FullName -Tail 20 | ForEach-Object { "::error::$_" }
+              }
+            exit 1
+          }
 
       - name: Install LLVM and pkg-config
         shell: pwsh

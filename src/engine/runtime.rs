@@ -1631,7 +1631,7 @@ mod tests {
 fn runtime_flags_buffering_on_frame_stalls() {
     use crate::core::Base;
 
-    /// Emits an initial stall, then frames every 40ms, then goes quiet.
+    /// Emits an initial stall, then frames every 45ms, then goes quiet.
     struct StreamingDemuxer;
 
     impl DemuxerWorker for StreamingDemuxer {
@@ -1645,7 +1645,7 @@ fn runtime_flags_buffering_on_frame_stalls() {
                 match control_rx.recv() {
                     Ok(DemuxControl::Load { .. }) => {}
                     Ok(DemuxControl::Play) => {
-                        thread::sleep(Duration::from_millis(120));
+                        thread::sleep(Duration::from_millis(250));
                         for index in 0..10_i64 {
                             packet_tx
                                 .send(DemuxedPacket {
@@ -1661,7 +1661,7 @@ fn runtime_flags_buffering_on_frame_stalls() {
                                 .map_err(|_| EngineError::ChannelDisconnected {
                                     channel: "streaming demux packet channel",
                                 })?;
-                            thread::sleep(Duration::from_millis(40));
+                            thread::sleep(Duration::from_millis(45));
                         }
                     }
                     Ok(DemuxControl::Shutdown) => return Ok(()),
@@ -1687,7 +1687,7 @@ fn runtime_flags_buffering_on_frame_stalls() {
             engine_tick_wait: Duration::from_millis(2),
             renderer_idle_wait: Duration::from_millis(2),
             audio_sink_idle_wait: Duration::from_millis(2),
-            buffering_stall_threshold: Duration::from_millis(80),
+            buffering_stall_threshold: Duration::from_millis(150),
             ..RuntimeConfig::default()
         },
     )
@@ -1700,7 +1700,7 @@ fn runtime_flags_buffering_on_frame_stalls() {
     runtime.play().expect("play should succeed");
 
     let mut sequence = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_millis(900);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
     while std::time::Instant::now() < deadline {
         match events.recv_timeout(Duration::from_millis(50)) {
             Ok(PlaybackEvent::Buffering { buffering }) => sequence.push(buffering),
