@@ -102,6 +102,12 @@ cargo test --lib --features vulkan
 cargo test --lib --features "audio vulkan"
 ```
 
+The CI windows job runs `scripts/ci-windows.sh` — the same steps can be run locally (requires `VCPKG_ROOT`):
+
+```powershell
+& 'C:\Program Files\Git\bin\bash.exe' -lc "VCPKG_ROOT='C:\Users\Alpha\vcpkg' ./scripts/ci-windows.sh"
+```
+
 ## Environment setup script
 
 For a new PowerShell session, dot-source the helper script to detect vcpkg/LLVM and set the required variables for that shell only:

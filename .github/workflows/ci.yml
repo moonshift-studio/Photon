@@ -74,59 +74,19 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Install LLVM and pkg-config
-        shell: pwsh
-        run: |
-          choco install llvm pkgconfiglite -y --no-progress
-
-      - name: Export environment
-        shell: pwsh
-        run: |
-          . .\scripts\dev-env.ps1
-          "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
-          "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" >> $env:GITHUB_ENV
-          "LIBCLANG_PATH=$env:LIBCLANG_PATH" >> $env:GITHUB_ENV
-          # NOTE: never export PATH via GITHUB_ENV - it replaces the runner
-          # PATH (cargo disappears for bash steps). DLL search paths are
-          # prepended per-step in the bash steps instead.
-
-      - name: Clippy (full-stack, all targets)
         shell: bash
-        run: |
-          set -o pipefail
-          export PATH="$(cygpath "$VCPKG_ROOT")/installed/x64-windows/bin:$PATH"
-          cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
-          status=$?
-          if [ $status -ne 0 ]; then
-            tail -n 30 "$RUNNER_TEMP/clippy.log" | while IFS= read -r line; do echo "::error::$line"; done
-          fi
-          exit $status
+        run: choco install llvm pkgconfiglite -y --no-progress
 
-      - name: Test matrix
+      - name: Export VCPKG_ROOT
         shell: bash
-        run: |
-          set -o pipefail
-          export PATH="$(cygpath "$VCPKG_ROOT")/installed/x64-windows/bin:$PATH"
-          log="$RUNNER_TEMP/test-matrix.log"
-          : > "$log"
-          failed=0
-          cargo check 2>&1 | tee -a "$log" || failed=1
-          cargo test --lib 2>&1 | tee -a "$log" || failed=1
-          cargo test --lib --features audio 2>&1 | tee -a "$log" || failed=1
-          cargo test --lib --features vulkan 2>&1 | tee -a "$log" || failed=1
-          cargo check --features ffmpeg 2>&1 | tee -a "$log" || failed=1
-          cargo test --lib --features "ffmpeg audio" 2>&1 | tee -a "$log" || failed=1
-          cargo test --lib --features full-stack 2>&1 | tee -a "$log" || failed=1
-          cargo check --features full-stack --examples 2>&1 | tee -a "$log" || failed=1
-          cargo test --features full-stack --test playback_integration 2>&1 | tee -a "$log" || failed=1
-          if [ $failed -ne 0 ]; then
-            grep -E "FAILED|panicked at" "$log" | tail -n 10 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -n 12 "$log" | while IFS= read -r line; do echo "::error::$line"; done
-            exit 1
-          fi
+        run: echo "VCPKG_ROOT=$RUNNER_TEMP\\vcpkg" >> "$GITHUB_ENV"
 
-      - name: Doctor
-        shell: pwsh
-        run: cargo run --features full-stack -- --doctor
+      # Single source of truth: the same script that can be run locally
+      # (scripts/ci-windows.sh). It derives PKG_CONFIG_PATH / LIBCLANG_PATH /
+      # DLL search paths from VCPKG_ROOT and never touches the runner PATH.
+      - name: Clippy + test matrix + doctor
+        shell: bash
+        run: ./scripts/ci-windows.sh
 
   linux:
     runs-on: ubuntu-latest
