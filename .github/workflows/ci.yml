@@ -85,16 +85,15 @@ jobs:
           "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
           "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH" >> $env:GITHUB_ENV
           "LIBCLANG_PATH=$env:LIBCLANG_PATH" >> $env:GITHUB_ENV
-          # Prepend DLL search paths for cargo test runtime linking.
-          "PATH=$env:VCPKG_ROOT\installed\x64-windows\bin;C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          # NOTE: never export PATH via GITHUB_ENV - it replaces the runner
+          # PATH (cargo disappears for bash steps). DLL search paths are
+          # prepended per-step in the bash steps instead.
 
       - name: Clippy (full-stack, all targets)
         shell: bash
         run: |
-          echo "::notice::shell=$BASH_VERSION"
-          echo "::notice::cargo=$(command -v cargo || echo MISSING)"
-          echo "::notice::PATH_head=$(echo "$PATH" | head -c 400)"
           set -o pipefail
+          export PATH="$(cygpath "$VCPKG_ROOT")/installed/x64-windows/bin:$PATH"
           cargo clippy --features full-stack --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
           status=$?
           if [ $status -ne 0 ]; then
@@ -106,6 +105,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          export PATH="$(cygpath "$VCPKG_ROOT")/installed/x64-windows/bin:$PATH"
           log="$RUNNER_TEMP/test-matrix.log"
           : > "$log"
           failed=0
