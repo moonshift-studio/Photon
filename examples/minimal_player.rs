@@ -18,7 +18,5 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(all(feature = "ffmpeg", feature = "audio", feature = "vulkan")))]
 fn main() {
-    eprintln!(
-        "build with --features \"ffmpeg audio vulkan\" to enable the windowed player"
-    );
+    eprintln!("build with --features \"ffmpeg audio vulkan\" to enable the windowed player");
 }

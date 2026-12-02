@@ -46,10 +46,11 @@ Building a custom player window:
 
 - Implement `VideoRenderer` (or use `LatestFrameRenderer` + `LatestFrameSlot`) to receive frames.
 - Present them with `VulkanPresentRenderer` against your own winit/Win32 window; pick `ScalingMode::Bilinear` (default) or `Nearest` via `VulkanPresentConfig`.
-- Or go offscreen: `RgbaConverter::new(RgbaConfig { width, height, .. })` + `converter.convert(&frame)` returns an RGBA slice ready for any texture uploader.
+- Or go offscreen: `RgbaConverter::new(RgbaConfig { width, height, .. })` + `converter.convert(&frame)` returns an RGBA slice ready for any texture uploader. HDR10/HLG frames are tone-mapped to SDR automatically (opt out with `ToneMappingMode::Clip`).
 - Choose an audio output device: `media_playback_engine::audio::list_output_devices()` + `EngineBuilder::with_ffmpeg_cpal_audio_output_on_device(name, config)`.
 - Consume text subtitles: `PlaybackEvent::SubtitleCue { start_micros, end_micros, text }`.
-- React to slow/network sources: `PlaybackEvent::Buffering { buffering }` fires on frame-production stalls (`RuntimeConfig::buffering_stall_threshold`, default 300 ms) and recovers when frames flow again.
+- Pick tracks at load: `MediaSource::new(uri).with_stream_selection(StreamSelection { audio: Some(2), .. })`; `MediaInfo::streams` lists every selectable stream (language/title included).
+- React to slow/network sources: `PlaybackEvent::Buffering { buffering }` fires on frame-production stalls (`RuntimeConfig::buffering_stall_threshold`, default 300 ms) and recovers when frames flow again; `runtime.source_throughput_bytes_per_sec()` + `pipeline_stats().source_bytes_read` estimate prebuffer progress.
 - See `examples/minimal_player.rs` and the `player` module for the reference wiring, and `examples/events_cli.rs` for the event/metadata surface.
 
 Native requirements: FFmpeg libraries (headers/libs + `.pc` files) and `libclang.dll` — see the setup sections below. The runtime is thread-safe; `EngineRuntime` methods may be called from any thread.
@@ -58,9 +59,9 @@ Native requirements: FFmpeg libraries (headers/libs + `.pc` files) and `libclang
 
 Remaining planned work, in rough priority order:
 
-- **HDR rendering**: frames already carry `color_transfer` (`Hdr10`/`Hlg`) metadata; the built-in converter still renders through the SDR path, so HDR sources need tone mapping before they look right.
 - **Hardware-accelerated decode** (NVDEC/D3D11VA): currently blocked — `ffmpeg-next` 9.x does not expose hwaccel contexts (`hw_device_ctx`, `get_format`); implementing it requires raw FFI against `AVCodecContext`.
-- **Buffering progress**: `pipeline_stats()` exposes queue depths for custom UIs; a richer progress model (prebuffer targets, byte-rate estimation) remains future work.
+- **HDR mastering metadata**: surface MaxCLL/MaxFALL instead of the fixed 1000-nit source assumption, and move tone mapping to the planned GPU YUV sampling path.
+- **Runtime track switching**: apply `StreamSelection` mid-playback with a pipeline flush, instead of at load time.
 
 ## Docs note
 
@@ -77,7 +78,9 @@ cargo doc --features full-stack --open
 - FFmpeg demux/decode with probed media metadata (duration, resolution, fps, codec, streams) and fast backward keyframe seeking
 - **Single-open architecture**: the demuxer publishes per-stream codec parameters + time bases to a shared slot; decoders build contexts from it instead of reopening the source — one open per load, network-friendly
 - Worker panic isolation: panicking workers surface as live `WorkerError` events and are recorded at shutdown
-- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR transfer characteristics (`Hdr10`/`Hlg`) are surfaced on frames as `color_transfer` metadata
+- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR10/HLG frames are tone-mapped to SDR in the converter (BT.2390 EETF, BT.2020→BT.709, sRGB)
+- **Track selection**: one stream per kind, chosen per load via `StreamSelection` (container index, with first-of-kind fallback); `MediaInfo::streams` lists every selectable stream with language/title tags
+- **Source progress**: demuxed byte counter and rolling bytes/second estimate exposed through `source_bytes_read()` / `pipeline_stats()` for buffering UIs
 - Audio: CPAL output resampled to the device rate/channels, device enumeration + selection by name, volume/mute control, pause/seek flushing
 - Subtitles: text/ASS cues decoded and delivered as `SubtitleCue` events (bitmap cues are skipped)
 - Video colors: BT.601/BT.709/BT.2020 matrices with limited/full luma range, pixel-aspect-ratio-aware letterboxing

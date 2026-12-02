@@ -21,12 +21,14 @@ pub mod prelude {
     pub use crate::clock::MasterClock;
     pub use crate::core::{ColorRange, ColorSpace, MediaTime, VideoPixelFormat};
     pub use crate::decoder::{DecodedAudioFrame, DecodedVideoFrame};
-    pub use crate::demuxer::MediaSource;
+    pub use crate::demuxer::{MediaSource, StreamSelection};
     pub use crate::engine::{EngineBuilder, EngineRuntime, PlaybackState, RuntimeConfig};
     pub use crate::error::{EngineError, Result};
-    pub use crate::events::{AudioStreamInfo, MediaInfo, PlaybackEvent, SubtitleCue, VideoStreamInfo};
+    pub use crate::events::{
+        AudioStreamInfo, MediaInfo, PlaybackEvent, StreamInfo, SubtitleCue, VideoStreamInfo,
+    };
     pub use crate::renderer::{
-        ChannelOrder, LatestFrameRenderer, LatestFrameSlot, RgbaConfig, RgbaConverter, RenderFrame,
+        ChannelOrder, LatestFrameRenderer, LatestFrameSlot, RenderFrame, RgbaConfig, RgbaConverter,
         ScalingMode, VideoRenderer, convert_frame_to_rgba,
     };
     #[cfg(feature = "vulkan")]

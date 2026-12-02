@@ -26,9 +26,9 @@ pub enum ColorRange {
 
 /// Electro-optical transfer characteristic of the decoded video.
 ///
-/// Surfaced so consumers can detect HDR content and apply their own tone
-/// mapping; the built-in CPU converter renders everything with the SDR path
-/// (HDR sources appear washed out until tone mapping is implemented).
+/// `Hdr10`/`Hlg` frames are tone-mapped to SDR by the built-in CPU converter
+/// (BT.2390, see `renderer::ToneMappingMode`); consumers can also apply their
+/// own mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorTransfer {
     /// Standard dynamic range (BT.709/BT.601 gamma, unspecified).

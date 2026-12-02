@@ -26,6 +26,13 @@ pub use cpal_output::{
 pub trait AudioFrameSink: Send {
     fn push_audio_frame(&mut self, frame: DecodedAudioFrame) -> Result<()>;
 
+    /// Single-attempt push used by [`run_audio_sink_loop`] so it can
+    /// supervise controls while waiting for capacity. Defaults to the
+    /// blocking push, which never reports [`EngineError::QueueFull`].
+    fn try_push_audio_frame(&mut self, frame: DecodedAudioFrame) -> Result<()> {
+        self.push_audio_frame(frame)
+    }
+
     /// Sets output gain in `[0.0, 1.0]`; values are clamped by the caller.
     fn set_volume(&mut self, _volume: f32) {}
 
@@ -41,12 +48,8 @@ pub trait AudioFrameSink: Send {
 pub enum AudioSinkControl {
     Flush,
     FlushAndSync { reply_tx: Sender<Result<()>> },
-    SetVolume {
-        volume: f32,
-    },
-    SetMuted {
-        muted: bool,
-    },
+    SetVolume { volume: f32 },
+    SetMuted { muted: bool },
     Shutdown,
 }
 
@@ -125,7 +128,43 @@ pub fn run_audio_sink_loop(
         }
 
         match frame_rx.recv_timeout(idle_wait) {
-            Ok(frame) => sink.push_audio_frame(frame)?,
+            Ok(frame) => {
+                // Retry while the ring is full instead of parking inside the
+                // sink: a full audio ring (e.g. paused playback stops the
+                // callback from draining it) must not hide a pending flush
+                // from `EngineRuntime::seek`, which blocks on its reply.
+                loop {
+                    match sink.try_push_audio_frame(frame.clone()) {
+                        Ok(()) => break,
+                        Err(EngineError::QueueFull { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+
+                    match control_rx.try_recv() {
+                        Ok(AudioSinkControl::Flush) => {
+                            drain_audio_frames(&frame_rx);
+                            sink.flush()?;
+                            break;
+                        }
+                        Ok(AudioSinkControl::FlushAndSync { reply_tx }) => {
+                            drain_audio_frames(&frame_rx);
+                            let _ = reply_tx.send(sink.flush());
+                            break;
+                        }
+                        Ok(AudioSinkControl::SetVolume { volume }) => sink.set_volume(volume),
+                        Ok(AudioSinkControl::SetMuted { muted }) => sink.set_muted(muted),
+                        Ok(AudioSinkControl::Shutdown) => return Ok(()),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(EngineError::ChannelDisconnected {
+                                channel: "audio sink control channel",
+                            });
+                        }
+                    }
+
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }

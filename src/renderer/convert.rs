@@ -5,12 +5,26 @@
 //! and the Vulkan presenter uses the same code for its swapchain uploads.
 
 use crate::{
-    core::ColorSpace,
+    core::{ColorRange, ColorSpace, ColorTransfer},
     decoder::{VideoPlane, VideoPlanes},
     error::{EngineError, Result},
 };
 
 use super::RenderFrame;
+
+/// HDR to SDR treatment applied to frames carrying an HDR transfer
+/// characteristic ([`ColorTransfer::Hdr10`] or [`ColorTransfer::Hlg`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToneMappingMode {
+    /// BT.2390 EETF: PQ/HLG EOTF to linear BT.2020, knee-based highlight
+    /// roll-off toward SDR range (1000 -> 100 nits), BT.2020 -> BT.709
+    /// gamut conversion, then sRGB encoding. Default.
+    #[default]
+    Bt2390,
+    /// Legacy behavior: decode HDR samples like SDR and clamp out-of-range
+    /// values (highlights blow out to white with no roll-off).
+    Clip,
+}
 
 /// Frame scaling filter used during conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +60,8 @@ pub struct RgbaConfig {
     pub scaling: ScalingMode,
     /// Output byte order.
     pub channel_order: ChannelOrder,
+    /// HDR to SDR treatment for HDR10/HLG frames; ignored for SDR frames.
+    pub tone_mapping: ToneMappingMode,
 }
 
 impl Default for RgbaConfig {
@@ -56,6 +72,7 @@ impl Default for RgbaConfig {
             clear_color: [0, 0, 0, 255],
             scaling: ScalingMode::default(),
             channel_order: ChannelOrder::default(),
+            tone_mapping: ToneMappingMode::default(),
         }
     }
 }
@@ -166,6 +183,7 @@ impl RgbaConverter {
         let clear_color = self.config.clear_color;
         let scaling = self.config.scaling;
         let channel_order = self.config.channel_order;
+        let tone_mapping = self.config.tone_mapping;
 
         let Self { buffer, .. } = self;
 
@@ -182,8 +200,12 @@ impl RgbaConverter {
             .clamp(1, 8);
         let use_threads = threads > 1 && scaled_height >= threads * 2;
 
-        let color_space = frame.color_space;
-        let color_range = frame.color_range;
+        let color = ColorParams {
+            color_space: frame.color_space,
+            color_range: frame.color_range,
+            color_transfer: frame.color_transfer,
+            tone_mapping,
+        };
         let order = channel_order;
         let x_indices: &[u32] = &scaler.x_indices;
         let y_indices: &[u32] = &scaler.y_indices;
@@ -210,28 +232,66 @@ impl RgbaConverter {
                     scope.spawn(move || match (&frame.planes, scaling) {
                         (VideoPlanes::Yuv420p { y, u, v }, ScalingMode::Nearest) => {
                             convert_rows_yuv420p(
-                                head, pitch, scaled_width, offset_x, y, u, v, x_indices,
-                                chunk_y_indices, color_space, color_range, order,
+                                head,
+                                pitch,
+                                scaled_width,
+                                offset_x,
+                                y,
+                                u,
+                                v,
+                                x_indices,
+                                chunk_y_indices,
+                                color,
+                                order,
                             )
                         }
                         (VideoPlanes::Yuv420p { y, u, v }, ScalingMode::Bilinear) => {
                             convert_rows_yuv420p_bilinear(
-                                head, pitch, scaled_width, offset_x, y, u, v, columns,
-                                first_row, rows, src_width, src_height, scaler_scaled_height,
-                                color_space, color_range, order,
+                                head,
+                                pitch,
+                                scaled_width,
+                                offset_x,
+                                y,
+                                u,
+                                v,
+                                columns,
+                                first_row,
+                                rows,
+                                src_width,
+                                src_height,
+                                scaler_scaled_height,
+                                color,
+                                order,
                             )
                         }
-                        (VideoPlanes::Nv12 { y, uv }, ScalingMode::Nearest) => {
-                            convert_rows_nv12(
-                                head, pitch, scaled_width, offset_x, y, uv, x_indices,
-                                chunk_y_indices, color_space, color_range, order,
-                            )
-                        }
+                        (VideoPlanes::Nv12 { y, uv }, ScalingMode::Nearest) => convert_rows_nv12(
+                            head,
+                            pitch,
+                            scaled_width,
+                            offset_x,
+                            y,
+                            uv,
+                            x_indices,
+                            chunk_y_indices,
+                            color,
+                            order,
+                        ),
                         (VideoPlanes::Nv12 { y, uv }, ScalingMode::Bilinear) => {
                             convert_rows_nv12_bilinear(
-                                head, pitch, scaled_width, offset_x, y, uv, columns, first_row,
-                                rows, src_width, src_height, scaler_scaled_height, color_space,
-                                color_range, order,
+                                head,
+                                pitch,
+                                scaled_width,
+                                offset_x,
+                                y,
+                                uv,
+                                columns,
+                                first_row,
+                                rows,
+                                src_width,
+                                src_height,
+                                scaler_scaled_height,
+                                color,
+                                order,
                             )
                         }
                     });
@@ -244,23 +304,64 @@ impl RgbaConverter {
             let offset_x = scaler.offset_x as usize;
             match (&frame.planes, scaling) {
                 (VideoPlanes::Yuv420p { y, u, v }, ScalingMode::Nearest) => convert_rows_yuv420p(
-                    video_rows, pitch, scaled_width, offset_x, y, u, v, x_indices, y_indices,
-                    color_space, color_range, order,
+                    video_rows,
+                    pitch,
+                    scaled_width,
+                    offset_x,
+                    y,
+                    u,
+                    v,
+                    x_indices,
+                    y_indices,
+                    color,
+                    order,
                 ),
                 (VideoPlanes::Yuv420p { y, u, v }, ScalingMode::Bilinear) => {
                     convert_rows_yuv420p_bilinear(
-                        video_rows, pitch, scaled_width, offset_x, y, u, v, columns, 0,
-                        scaled_height, src_width, src_height, scaler_scaled_height, color_space,
-                        color_range, order,
+                        video_rows,
+                        pitch,
+                        scaled_width,
+                        offset_x,
+                        y,
+                        u,
+                        v,
+                        columns,
+                        0,
+                        scaled_height,
+                        src_width,
+                        src_height,
+                        scaler_scaled_height,
+                        color,
+                        order,
                     )
                 }
                 (VideoPlanes::Nv12 { y, uv }, ScalingMode::Nearest) => convert_rows_nv12(
-                    video_rows, pitch, scaled_width, offset_x, y, uv, x_indices, y_indices,
-                    color_space, color_range, order,
+                    video_rows,
+                    pitch,
+                    scaled_width,
+                    offset_x,
+                    y,
+                    uv,
+                    x_indices,
+                    y_indices,
+                    color,
+                    order,
                 ),
                 (VideoPlanes::Nv12 { y, uv }, ScalingMode::Bilinear) => convert_rows_nv12_bilinear(
-                    video_rows, pitch, scaled_width, offset_x, y, uv, columns, 0, scaled_height,
-                    src_width, src_height, scaler_scaled_height, color_space, color_range, order,
+                    video_rows,
+                    pitch,
+                    scaled_width,
+                    offset_x,
+                    y,
+                    uv,
+                    columns,
+                    0,
+                    scaled_height,
+                    src_width,
+                    src_height,
+                    scaler_scaled_height,
+                    color,
+                    order,
                 ),
             }
         }
@@ -391,19 +492,20 @@ fn validate_plane_layout(width: u32, height: u32, planes: &VideoPlanes) -> Resul
 
     let plane_bytes = |plane: &VideoPlane| plane.bytes.len();
 
-    let check = |name: &str, stride: usize, min_stride: usize, len: usize, min_len: usize| -> Result<()> {
-        if stride < min_stride {
-            return Err(convert_error(format!(
-                "{name} stride {stride} is smaller than required {min_stride}"
-            )));
-        }
-        if len < min_len {
-            return Err(convert_error(format!(
-                "{name} plane has {len} bytes but requires at least {min_len}"
-            )));
-        }
-        Ok(())
-    };
+    let check =
+        |name: &str, stride: usize, min_stride: usize, len: usize, min_len: usize| -> Result<()> {
+            if stride < min_stride {
+                return Err(convert_error(format!(
+                    "{name} stride {stride} is smaller than required {min_stride}"
+                )));
+            }
+            if len < min_len {
+                return Err(convert_error(format!(
+                    "{name} plane has {len} bytes but requires at least {min_len}"
+                )));
+            }
+            Ok(())
+        };
 
     match planes {
         VideoPlanes::Yuv420p { y, u, v } => {
@@ -464,8 +566,7 @@ fn convert_rows_yuv420p(
     v_plane: &VideoPlane,
     x_indices: &[u32],
     y_indices: &[u32],
-    color_space: ColorSpace,
-    color_range: crate::core::ColorRange,
+    color: ColorParams,
     order: ChannelOrder,
 ) {
     for (row, &src_y_raw) in y_indices.iter().enumerate() {
@@ -480,13 +581,7 @@ fn convert_rows_yuv420p(
         for (column, &src_x_raw) in x_indices.iter().enumerate() {
             let src_x = src_x_raw as usize;
             let chroma_x = src_x / 2;
-            let (red, green, blue) = yuv_to_rgb(
-                y_row[src_x],
-                u_row[chroma_x],
-                v_row[chroma_x],
-                color_space,
-                color_range,
-            );
+            let (red, green, blue) = color.to_rgb(y_row[src_x], u_row[chroma_x], v_row[chroma_x]);
 
             let pixel = &mut out_row[column * 4..column * 4 + 4];
             match order {
@@ -517,8 +612,7 @@ fn convert_rows_nv12(
     uv_plane: &VideoPlane,
     x_indices: &[u32],
     y_indices: &[u32],
-    color_space: ColorSpace,
-    color_range: crate::core::ColorRange,
+    color: ColorParams,
     order: ChannelOrder,
 ) {
     for (row, &src_y_raw) in y_indices.iter().enumerate() {
@@ -533,13 +627,8 @@ fn convert_rows_nv12(
             let src_x = src_x_raw as usize;
             let chroma_x = src_x / 2;
             let uv_index = chroma_x * 2;
-            let (red, green, blue) = yuv_to_rgb(
-                y_row[src_x],
-                uv_row[uv_index],
-                uv_row[uv_index + 1],
-                color_space,
-                color_range,
-            );
+            let (red, green, blue) =
+                color.to_rgb(y_row[src_x], uv_row[uv_index], uv_row[uv_index + 1]);
 
             let pixel = &mut out_row[column * 4..column * 4 + 4];
             match order {
@@ -608,16 +697,14 @@ fn convert_rows_yuv420p_bilinear(
     src_width: u32,
     src_height: u32,
     scaled_height: u32,
-    color_space: ColorSpace,
-    color_range: crate::core::ColorRange,
+    color: ColorParams,
     order: ChannelOrder,
 ) {
     let chroma_width = src_width.div_ceil(2) as usize;
     let chroma_height = src_height.div_ceil(2) as usize;
 
     for (row, chunk_row) in (first_row..first_row + rows).enumerate() {
-        let (y0, wy, cy0, cwy) =
-            bilinear_row_positions(chunk_row, src_height, scaled_height);
+        let (y0, wy, cy0, cwy) = bilinear_row_positions(chunk_row, src_height, scaled_height);
         let y1 = (y0 + 1).min(src_height as usize - 1);
         let cy1 = (cy0 + 1).min(chroma_height - 1);
 
@@ -660,8 +747,7 @@ fn convert_rows_yuv420p_bilinear(
                 cwy,
             );
 
-            let (red, green, blue) =
-                yuv_to_rgb(y_value, u_value, v_value, color_space, color_range);
+            let (red, green, blue) = color.to_rgb(y_value, u_value, v_value);
             let pixel = &mut out_row[column * 4..column * 4 + 4];
             match order {
                 ChannelOrder::Bgra => {
@@ -695,16 +781,14 @@ fn convert_rows_nv12_bilinear(
     src_width: u32,
     src_height: u32,
     scaled_height: u32,
-    color_space: ColorSpace,
-    color_range: crate::core::ColorRange,
+    color: ColorParams,
     order: ChannelOrder,
 ) {
     let chroma_width = src_width.div_ceil(2) as usize;
     let chroma_height = src_height.div_ceil(2) as usize;
 
     for (row, chunk_row) in (first_row..first_row + rows).enumerate() {
-        let (y0, wy, cy0, cwy) =
-            bilinear_row_positions(chunk_row, src_height, scaled_height);
+        let (y0, wy, cy0, cwy) = bilinear_row_positions(chunk_row, src_height, scaled_height);
         let y1 = (y0 + 1).min(src_height as usize - 1);
         let cy1 = (cy0 + 1).min(chroma_height - 1);
 
@@ -747,8 +831,7 @@ fn convert_rows_nv12_bilinear(
                 cwy,
             );
 
-            let (red, green, blue) =
-                yuv_to_rgb(y_value, u_value, v_value, color_space, color_range);
+            let (red, green, blue) = color.to_rgb(y_value, u_value, v_value);
             let pixel = &mut out_row[column * 4..column * 4 + 4];
             match order {
                 ChannelOrder::Bgra => {
@@ -782,8 +865,7 @@ fn fit_dimensions(
         .min(f64::from(target_height) / f64::from(source_height));
 
     let scaled_width = ((f64::from(source_width) * scale).round() as u32).clamp(1, target_width);
-    let scaled_height = ((f64::from(source_height) * scale).round() as u32)
-        .clamp(1, target_height);
+    let scaled_height = ((f64::from(source_height) * scale).round() as u32).clamp(1, target_height);
 
     (
         scaled_width,
@@ -791,6 +873,219 @@ fn fit_dimensions(
         (target_width - scaled_width) / 2,
         (target_height - scaled_height) / 2,
     )
+}
+
+/// Color decode parameters shared by every per-pixel conversion of a frame.
+#[derive(Debug, Clone, Copy)]
+struct ColorParams {
+    color_space: ColorSpace,
+    color_range: ColorRange,
+    color_transfer: ColorTransfer,
+    tone_mapping: ToneMappingMode,
+}
+
+impl ColorParams {
+    /// Converts one 8-bit YUV sample to 8-bit RGB. HDR transfers are tone
+    /// mapped per [`ToneMappingMode`]; SDR samples (and `Clip`) take the
+    /// fixed-point fast path.
+    #[inline]
+    fn to_rgb(self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+        if self.color_transfer == ColorTransfer::Sdr || self.tone_mapping == ToneMappingMode::Clip {
+            yuv_to_rgb(y, u, v, self.color_space, self.color_range)
+        } else {
+            hdr_yuv_to_sdr_rgb(
+                y,
+                u,
+                v,
+                self.color_range,
+                self.color_transfer,
+                self.color_space,
+            )
+        }
+    }
+}
+
+/// Nominal peak of HDR sources in cd/m2. HDR10 mastering metadata (MaxCLL) is
+/// not surfaced by the decoder, so both HDR10 and HLG assume the HLG
+/// reference display peak.
+const HDR_SOURCE_PEAK_NITS: f64 = 1000.0;
+/// Luminance that maps to SDR white after tone mapping (BT.2408 reference
+/// white). Highlights above this roll off into the 8-bit headroom.
+const TONE_MAP_TARGET_PEAK_NITS: f64 = 203.0;
+
+/// SMPTE ST 2084 (PQ) inverse EOTF: linear light in cd/m2 to a signal in
+/// [0, 1] over the 10_000 cd/m2 PQ range.
+#[inline]
+fn pq_oetf(nits: f64) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+    let y = (nits / 10_000.0).clamp(0.0, 1.0);
+    let yp = y.powf(M1);
+    ((C1 + C2 * yp) / (1.0 + C3 * yp)).powf(M2)
+}
+
+/// SMPTE ST 2084 (PQ) EOTF: signal in [0, 1] to linear light in cd/m2.
+#[inline]
+fn pq_eotf(signal: f64) -> f64 {
+    const M1_INV: f64 = 16384.0 / 2610.0;
+    const M2_INV: f64 = 4096.0 / (2523.0 * 128.0);
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+    let signal = signal.clamp(0.0, 1.0);
+    let xp = signal.powf(M2_INV);
+    let num = (xp - C1).max(0.0);
+    let den = (C2 - C3 * xp).max(1e-9);
+    10_000.0 * (num / den).powf(M1_INV)
+}
+
+/// ARIB STD-B67 HLG inverse OETF: signal in [0, 1] to scene-linear light
+/// normalized to [0, 1].
+#[inline]
+fn hlg_inverse_oetf(signal: f64) -> f64 {
+    const A: f64 = 0.17883277;
+    const B: f64 = 0.28466892;
+    const C: f64 = 0.55991073;
+
+    let e = signal.clamp(0.0, 1.0);
+    if e <= 0.5 {
+        (e * e) / 3.0
+    } else {
+        (((e - C) / A).exp() + B) / 12.0
+    }
+}
+
+/// BT.2390 EETF scale factor for the PQ-encoded luma `luma_nits`: 1.0 below
+/// the knee, rolling highlights off toward the target peak above it.
+fn bt2390_luma_scale(luma_nits: f64) -> f64 {
+    let src_norm = pq_oetf(HDR_SOURCE_PEAK_NITS);
+    let max_lum = pq_oetf(TONE_MAP_TARGET_PEAK_NITS) / src_norm;
+    let knee = 1.5 * max_lum - 0.5;
+    let yp = pq_oetf(luma_nits) / src_norm;
+    if yp <= 0.0 || yp <= knee || knee >= 1.0 {
+        return 1.0;
+    }
+
+    let t = (yp - knee) / (1.0 - knee);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let p = (2.0 * t3 - 3.0 * t2 + 1.0) * knee
+        + (t3 - 2.0 * t2 + t) * (1.0 - knee)
+        + (-2.0 * t3 + 3.0 * t2) * max_lum;
+
+    p / yp
+}
+
+/// Tone maps linear BT.2020 RGB (cd/m2) to the SDR target range by scaling
+/// each channel's PQ encoding with the BT.2390 luma scale factor.
+fn bt2390_tone_map(red_nits: f64, green_nits: f64, blue_nits: f64) -> (f64, f64, f64) {
+    let luma = 0.2627 * red_nits + 0.6780 * green_nits + 0.0593 * blue_nits;
+    let scale = bt2390_luma_scale(luma);
+    let map = |nits: f64| pq_eotf(pq_oetf(nits) * scale);
+    (map(red_nits), map(green_nits), map(blue_nits))
+}
+
+/// Matrix (Kr, Kb) coefficients for the YUV families carried in
+/// [`ColorSpace`].
+#[inline]
+fn matrix_coefficients(color_space: ColorSpace) -> (f64, f64) {
+    match color_space {
+        ColorSpace::Bt601 => (0.299, 0.114),
+        ColorSpace::Bt709 => (0.2126, 0.0722),
+        ColorSpace::Bt2020 => (0.2627, 0.0593),
+    }
+}
+
+/// Full HDR sample path: 8-bit YUV -> linear HDR -> BT.2390 tone map ->
+/// (BT.2020 -> BT.709 gamut) -> sRGB.
+fn hdr_yuv_to_sdr_rgb(
+    y: u8,
+    u: u8,
+    v: u8,
+    color_range: ColorRange,
+    color_transfer: ColorTransfer,
+    color_space: ColorSpace,
+) -> (u8, u8, u8) {
+    // 1. Normalize to luma [0, 1] and chroma [-0.5, 0.5].
+    let (yf, cb, cr) = match color_range {
+        ColorRange::Limited => (
+            (f64::from(y) - 16.0) / 219.0,
+            (f64::from(u) - 128.0) / 224.0,
+            (f64::from(v) - 128.0) / 224.0,
+        ),
+        ColorRange::Full => (
+            f64::from(y) / 255.0,
+            (f64::from(u) - 128.0) / 255.0,
+            (f64::from(v) - 128.0) / 255.0,
+        ),
+    };
+
+    // 2. YUV -> non-linear RGB with the source matrix coefficients.
+    let (kr, kb) = matrix_coefficients(color_space);
+    let kg = 1.0 - kr - kb;
+    let red_signal = yf + 2.0 * (1.0 - kr) * cr;
+    let green_signal = yf - (2.0 * kr * (1.0 - kr) / kg) * cr - (2.0 * kb * (1.0 - kb) / kg) * cb;
+    let blue_signal = yf + 2.0 * (1.0 - kb) * cb;
+
+    // 3. EOTF to linear light in cd/m2. HLG is scene-referred, so the OOTF
+    //    (gamma 1.2 at the 1000 cd/m2 reference display) is applied first.
+    let (red_nits, green_nits, blue_nits) = match color_transfer {
+        ColorTransfer::Hdr10 => (
+            pq_eotf(red_signal) * 10_000.0,
+            pq_eotf(green_signal) * 10_000.0,
+            pq_eotf(blue_signal) * 10_000.0,
+        ),
+        ColorTransfer::Hlg => {
+            let rs = hlg_inverse_oetf(red_signal);
+            let gs = hlg_inverse_oetf(green_signal);
+            let bs = hlg_inverse_oetf(blue_signal);
+            let scene_luma = 0.2627 * rs + 0.6780 * gs + 0.0593 * bs;
+            let ootf_scale = scene_luma.powf(0.2) * HDR_SOURCE_PEAK_NITS;
+            (rs * ootf_scale, gs * ootf_scale, bs * ootf_scale)
+        }
+        ColorTransfer::Sdr => unreachable!("SDR frames take the fast path"),
+    };
+
+    // 4. BT.2390 tone mapping.
+    let (red_t, green_t, blue_t) = bt2390_tone_map(red_nits, green_nits, blue_nits);
+
+    // 5. Normalize against the SDR reference white.
+    let mut red_linear = (red_t / TONE_MAP_TARGET_PEAK_NITS).max(0.0);
+    let mut green_linear = (green_t / TONE_MAP_TARGET_PEAK_NITS).max(0.0);
+    let mut blue_linear = (blue_t / TONE_MAP_TARGET_PEAK_NITS).max(0.0);
+
+    // 6. BT.2020 -> BT.709 gamut conversion (identity for BT.601/709).
+    if color_space == ColorSpace::Bt2020 {
+        let r = 1.6605 * red_linear - 0.5876 * green_linear - 0.0728 * blue_linear;
+        let g = -0.1246 * red_linear + 1.1329 * green_linear - 0.0083 * blue_linear;
+        let b = -0.0181 * red_linear - 0.1006 * green_linear + 1.1187 * blue_linear;
+        red_linear = r.max(0.0);
+        green_linear = g.max(0.0);
+        blue_linear = b.max(0.0);
+    }
+
+    // 7. sRGB encode.
+    (
+        srgb_encode(red_linear),
+        srgb_encode(green_linear),
+        srgb_encode(blue_linear),
+    )
+}
+
+#[inline]
+fn srgb_encode(linear: f64) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0 + 0.5) as u8
 }
 
 #[inline]
@@ -814,7 +1109,9 @@ fn yuv_to_rgb(
         (ColorSpace::Bt601, crate::core::ColorRange::Full) => (91_881, 22_554, 46_802, 116_130),
         (ColorSpace::Bt709, crate::core::ColorRange::Limited) => (117_489, 13_975, 34_925, 138_439),
         (ColorSpace::Bt709, crate::core::ColorRange::Full) => (103_188, 12_274, 30_680, 121_617),
-        (ColorSpace::Bt2020, crate::core::ColorRange::Limited) => (110_014, 12_277, 42_626, 140_363),
+        (ColorSpace::Bt2020, crate::core::ColorRange::Limited) => {
+            (110_014, 12_277, 42_626, 140_363)
+        }
         (ColorSpace::Bt2020, crate::core::ColorRange::Full) => (96_650, 10_784, 37_444, 123_282),
     };
 
@@ -822,7 +1119,11 @@ fn yuv_to_rgb(
     let green = luma - gu * chroma_u - gv * chroma_v;
     let blue = luma + bu * chroma_u;
 
-    (clamp_channel(red), clamp_channel(green), clamp_channel(blue))
+    (
+        clamp_channel(red),
+        clamp_channel(green),
+        clamp_channel(blue),
+    )
 }
 
 #[inline]
@@ -845,12 +1146,22 @@ mod tests {
     };
 
     use super::{
-        bilinear_row_positions, convert_frame_to_rgba, fit_dimensions, interp2, interp2d,
-        validate_plane_layout, yuv_to_rgb, ScalingMode,
+        RgbaConfig, RgbaConverter, ScalingMode, ToneMappingMode, bilinear_row_positions,
+        bt2390_luma_scale, convert_frame_to_rgba, fit_dimensions, hdr_yuv_to_sdr_rgb,
+        hlg_inverse_oetf, interp2, interp2d, pq_eotf, pq_oetf, validate_plane_layout, yuv_to_rgb,
     };
     use crate::renderer::RenderFrame;
 
     fn solid_frame(width: u32, height: u32, y: u8) -> RenderFrame {
+        solid_frame_with_transfer(width, height, y, ColorTransfer::Sdr)
+    }
+
+    fn solid_frame_with_transfer(
+        width: u32,
+        height: u32,
+        y: u8,
+        transfer: ColorTransfer,
+    ) -> RenderFrame {
         let y_len = width as usize * height as usize;
         let c_len = (width as usize / 2).max(1) * (height as usize / 2).max(1);
         RenderFrame {
@@ -860,9 +1171,13 @@ mod tests {
             width,
             height,
             pixel_format: VideoPixelFormat::Yuv420p,
-            color_space: ColorSpace::Bt709,
+            color_space: if transfer == ColorTransfer::Sdr {
+                ColorSpace::Bt709
+            } else {
+                ColorSpace::Bt2020
+            },
             color_range: ColorRange::Limited,
-            color_transfer: ColorTransfer::Sdr,
+            color_transfer: transfer,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![y; y_len], width as usize),
@@ -1084,5 +1399,174 @@ mod tests {
     fn converter_rejects_zero_output_size() {
         let frame = solid_frame(4, 4, 128);
         assert!(convert_frame_to_rgba(&frame, 0, 4, ScalingMode::Nearest).is_err());
+    }
+
+    #[test]
+    fn pq_round_trips_luminance() {
+        for nits in [0.005, 0.1, 1.0, 100.0, 203.0, 1000.0, 10_000.0] {
+            let signal = pq_oetf(nits);
+            assert!(
+                (0.0..=1.0).contains(&signal),
+                "pq({nits}) = {signal} out of range"
+            );
+            let back = pq_eotf(signal);
+            assert!(
+                (back - nits).abs() <= nits * 1e-6 + 1e-6,
+                "pq roundtrip {nits}: got {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_matches_known_reference_points() {
+        // 100 nits ≈ 0.508 and 1000 nits ≈ 0.752 in the PQ curve.
+        assert!((pq_oetf(100.0) - 0.508_1).abs() < 1e-3);
+        assert!((pq_oetf(1000.0) - 0.751_8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hlg_inverse_oetf_matches_reference_points() {
+        assert_eq!(hlg_inverse_oetf(0.0), 0.0);
+        assert!((hlg_inverse_oetf(0.5) - 1.0 / 12.0).abs() < 1e-9);
+        // 75% signal ≈ 0.265 scene-linear (HLG reference white region).
+        assert!((hlg_inverse_oetf(0.75) - 0.265).abs() < 5e-3);
+    }
+
+    #[test]
+    fn bt2390_scale_is_unity_below_knee_and_rolls_off_above() {
+        // Far below the knee: untouched.
+        assert!((bt2390_luma_scale(20.0) - 1.0).abs() < 1e-9);
+        assert!((bt2390_luma_scale(0.0) - 1.0).abs() < 1e-9);
+
+        let five_hundred = bt2390_luma_scale(500.0);
+        let thousand = bt2390_luma_scale(1000.0);
+        assert!(five_hundred < 1.0, "500 nits should compress");
+        assert!(
+            thousand < five_hundred,
+            "deeper highlights compress more: {thousand} vs {five_hundred}"
+        );
+    }
+
+    #[test]
+    fn hdr_gray_stays_neutral() {
+        for (transfer, y) in [
+            (ColorTransfer::Hdr10, 128_u8),
+            (ColorTransfer::Hdr10, 235),
+            (ColorTransfer::Hlg, 128),
+            (ColorTransfer::Hlg, 180),
+            (ColorTransfer::Hlg, 235),
+        ] {
+            let (r, g, b) = hdr_yuv_to_sdr_rgb(
+                y,
+                128,
+                128,
+                ColorRange::Limited,
+                transfer,
+                ColorSpace::Bt2020,
+            );
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            assert!(
+                max - min <= 1,
+                "gray {y} ({transfer:?}) went chromatic: ({r}, {g}, {b})"
+            );
+        }
+    }
+
+    #[test]
+    fn hdr_tone_mapping_is_monotonic_in_brightness() {
+        // HLG gray ramp through inverse OETF breakpoints.
+        let mut previous = -1_i32;
+        for y in [81_u8, 128, 180, 206, 235] {
+            let (r, _, _) = hdr_yuv_to_sdr_rgb(
+                y,
+                128,
+                128,
+                ColorRange::Limited,
+                ColorTransfer::Hlg,
+                ColorSpace::Bt2020,
+            );
+            assert!(
+                i32::from(r) >= previous,
+                "HLG gray ramp not monotonic at {y}"
+            );
+            previous = i32::from(r);
+        }
+    }
+
+    #[test]
+    fn hlg_diffuse_white_lands_near_sdr_top() {
+        // HLG 75% signal is the BT.2408 reference diffuse white; after
+        // tone mapping toward the 203-nit SDR target it should land in the
+        // upper SDR range without hard clipping.
+        let (r, g, b) = hdr_yuv_to_sdr_rgb(
+            180,
+            128,
+            128,
+            ColorRange::Limited,
+            ColorTransfer::Hlg,
+            ColorSpace::Bt2020,
+        );
+        assert!((210..=250).contains(&r), "HLG diffuse white landed at {r}");
+        assert_eq!(r, g);
+        assert_eq!(g, b);
+    }
+
+    #[test]
+    fn hdr10_highlights_clip_into_the_sdr_headroom() {
+        // PQ 100% signal (10000 nits) must saturate at white.
+        let (r, _, _) = hdr_yuv_to_sdr_rgb(
+            235,
+            128,
+            128,
+            ColorRange::Limited,
+            ColorTransfer::Hdr10,
+            ColorSpace::Bt2020,
+        );
+        assert_eq!(r, 255);
+    }
+
+    #[test]
+    fn tone_mapping_changes_hdr_output_but_clip_preserves_legacy_behavior() {
+        // Y=180 (HLG diffuse white) tone maps below white; Y=235 saturates
+        // in both paths and could not tell them apart.
+        let hdr = solid_frame_with_transfer(4, 4, 180, ColorTransfer::Hdr10);
+        let sdr = solid_frame(4, 4, 180);
+
+        let convert_with = |frame: &RenderFrame, mode: ToneMappingMode| {
+            let mut converter = RgbaConverter::new(RgbaConfig {
+                width: 4,
+                height: 4,
+                tone_mapping: mode,
+                ..RgbaConfig::default()
+            })
+            .expect("converter");
+            converter.convert(frame).expect("convert").to_vec()
+        };
+
+        let clip = convert_with(&hdr, ToneMappingMode::Clip);
+        let sdr_out = convert_with(&sdr, ToneMappingMode::Clip);
+        assert_eq!(clip, sdr_out, "Clip mode must decode HDR samples like SDR");
+
+        let mapped = convert_with(&hdr, ToneMappingMode::Bt2390);
+        assert_ne!(mapped, clip, "Bt2390 should change HDR output");
+    }
+
+    #[test]
+    fn tone_mapping_setting_is_ignored_for_sdr_frames() {
+        let frame = solid_frame(4, 4, 128);
+        let default_out =
+            convert_frame_to_rgba(&frame, 4, 4, ScalingMode::Nearest).expect("default");
+        let clip_out = {
+            let mut converter = RgbaConverter::new(RgbaConfig {
+                width: 4,
+                height: 4,
+                tone_mapping: ToneMappingMode::Clip,
+                ..RgbaConfig::default()
+            })
+            .expect("converter");
+            converter.convert(&frame).expect("convert").to_vec()
+        };
+        assert_eq!(default_out, clip_out);
     }
 }

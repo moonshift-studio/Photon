@@ -6,6 +6,7 @@
 
 use std::{
     sync::Arc,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,7 @@ use crate::{
     audio::CpalAudioOutputConfig,
     core::MediaTime,
     demuxer::MediaSource,
-    engine::{EngineBuilder, EngineRuntime, PipelineBackends},
+    engine::{EngineBuilder, EngineRuntime, PipelineBackends, PlaybackState},
     events::PlaybackEvent,
     renderer::{
         LatestFrameRenderer, LatestFrameSlot, RenderFrame, VulkanPresentConfig,
@@ -34,6 +35,92 @@ enum AppEvent {
     FrameReady,
 }
 
+/// One queued control, processed off the winit event loop.
+///
+/// `EngineRuntime::seek` synchronously drains and flushes the pipeline
+/// before returning, which can take tens of milliseconds (or the flush
+/// timeout in pathological cases). Running it on the event-loop thread is
+/// what made the arrow keys intermittently freeze the window; `pause()` has
+/// the same blocking flush, so Space is routed through the worker too.
+///
+/// Scrub requests carry a relative step instead of an absolute target: the
+/// seek worker folds consecutive steps into one flush chain and computes
+/// the target from the clock at execution time, so rapid presses accumulate
+/// (five Left presses scrub five steps back in a single seek) instead of
+/// repeatedly re-seeking from a stale position.
+enum PlayerRequest {
+    Scrub { delta_micros: i64 },
+    TogglePlayback,
+}
+
+/// Executes one queued control on the worker thread. Requests that pile up
+/// while a flush chain runs are folded here: consecutive scrub steps merge
+/// into a single seek, and a play/pause pressed mid-burst is handled after
+/// the seek so it is never swallowed by the fold.
+fn handle_player_request(
+    runtime: &Arc<EngineRuntime>,
+    requests: &crossbeam_channel::Receiver<PlayerRequest>,
+    request: PlayerRequest,
+) {
+    match request {
+        PlayerRequest::TogglePlayback => toggle_playback(runtime),
+        PlayerRequest::Scrub { delta_micros } => {
+            let mut delta_micros = delta_micros;
+            let mut pending_toggle = false;
+            loop {
+                match requests.try_recv() {
+                    Ok(PlayerRequest::Scrub { delta_micros: next }) => {
+                        delta_micros = delta_micros.saturating_add(next);
+                    }
+                    Ok(PlayerRequest::TogglePlayback) => pending_toggle = true,
+                    Err(crossbeam_channel::TryRecvError::Empty)
+                    | Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                }
+            }
+
+            // Compute the target at execution time: the clock only
+            // re-anchors when the previous seek completes, so an absolute
+            // target captured at press time can be stale or duplicated.
+            let target = runtime
+                .clock()
+                .current_pts()
+                .saturating_add_micros(delta_micros)
+                .max(MediaTime::ZERO);
+            let target = runtime
+                .media_info()
+                .and_then(|info| info.duration())
+                .filter(|duration| duration.as_micros() > 0)
+                .map(|duration| target.min(duration))
+                .unwrap_or(target);
+
+            if let Err(err) = runtime.seek(
+                target,
+                runtime.playback_state() == PlaybackState::Playing,
+            ) {
+                eprintln!("seek failed: {err}");
+            }
+
+            if pending_toggle {
+                toggle_playback(runtime);
+            }
+        }
+    }
+}
+
+fn toggle_playback(runtime: &Arc<EngineRuntime>) {
+    let result = match runtime.playback_state() {
+        PlaybackState::Playing => runtime.pause(),
+        PlaybackState::Paused => runtime.play(),
+        // Mid-seek (a failed seek parks on `Paused`; a live one cannot be
+        // pending here because the worker is sequential) or before load:
+        // nothing to toggle.
+        _ => return,
+    };
+    if let Err(err) = result {
+        eprintln!("playback command failed: {err}");
+    }
+}
+
 struct WindowedApp {
     source: String,
     proxy: EventLoopProxy<AppEvent>,
@@ -41,7 +128,9 @@ struct WindowedApp {
     events: Option<crossbeam_channel::Receiver<PlaybackEvent>>,
     window: Option<Arc<Window>>,
     renderer: Option<VulkanPresentRenderer>,
-    runtime: Option<EngineRuntime>,
+    runtime: Option<Arc<EngineRuntime>>,
+    seek_requests: Option<crossbeam_channel::Sender<PlayerRequest>>,
+    seek_worker: Option<JoinHandle<()>>,
     last_frame: Option<RenderFrame>,
     playing: bool,
     frames_presented: u64,
@@ -58,6 +147,8 @@ impl WindowedApp {
             window: None,
             renderer: None,
             runtime: None,
+            seek_requests: None,
+            seek_worker: None,
             last_frame: None,
             playing: false,
             frames_presented: 0,
@@ -129,6 +220,29 @@ impl WindowedApp {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.events = Some(runtime.subscribe());
+
+        let runtime = Arc::new(runtime);
+        let (seek_tx, seek_rx) = crossbeam_channel::bounded::<PlayerRequest>(32);
+        let worker_runtime = runtime.clone();
+        let worker = std::thread::Builder::new()
+            .name("windowed-seek-worker".to_string())
+            .spawn(move || {
+                while let Ok(request) = seek_rx.recv() {
+                    // A panicking worker would silently kill scrubbing (the
+                    // UI keeps sending into a disconnected channel); report
+                    // and keep serving requests instead.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_player_request(&worker_runtime, &seek_rx, request);
+                    }));
+                    if let Err(payload) = outcome {
+                        eprintln!("seek worker panicked: {payload:?}");
+                    }
+                }
+            })
+            .map_err(|err| format!("failed to spawn seek worker: {err}"))?;
+
+        self.seek_requests = Some(seek_tx);
+        self.seek_worker = Some(worker);
         self.runtime = Some(runtime);
         self.update_title();
         self.request_redraw();
@@ -187,60 +301,52 @@ impl WindowedApp {
         }
     }
 
-    fn toggle_playback(&mut self) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
+    /// Queues a control for the worker thread. Returns false when the
+    /// backlog is full or the worker is gone, so the caller can reflect that
+    /// in its optimistic UI state.
+    fn send_request(&mut self, request: PlayerRequest) -> bool {
+        let Some(seek_tx) = self.seek_requests.as_ref() else {
+            return false;
         };
 
-        let result = if self.playing {
-            runtime.pause()
-        } else {
-            runtime.play()
-        };
-
-        match result {
-            Ok(()) => {
-                self.playing = !self.playing;
-                self.update_title();
+        // Fire-and-forget: the worker folds queued steps, computes the
+        // clamped target at execution time, and performs the pipeline
+        // flushes so this event-loop thread never blocks on them.
+        match seek_tx.try_send(request) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                eprintln!("playback control backlog full; request dropped");
+                false
             }
-            Err(err) => eprintln!("playback command failed: {err}"),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
         }
     }
 
-    fn seek_relative(&self, delta_micros: i64) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
-        };
+    fn seek_relative(&mut self, delta_micros: i64) {
+        self.send_request(PlayerRequest::Scrub { delta_micros });
+    }
 
-        let mut target = runtime
-            .clock()
-            .current_pts()
-            .saturating_add_micros(delta_micros)
-            .max(MediaTime::ZERO);
-
-        // Clamp to the media duration so seeking past the end lands on the
-        // final frame instead of running the demuxer off the cliff.
-        if let Some(duration) = runtime
-            .media_info()
-            .and_then(|info| info.duration())
-            .filter(|duration| duration.as_micros() > 0)
-        {
-            target = target.min(duration);
+    /// Stops accepting seeks, waits for the in-flight one, and shuts the
+    /// runtime down. Safe to call more than once.
+    fn teardown(&mut self) {
+        self.seek_requests.take();
+        if let Some(worker) = self.seek_worker.take() {
+            let _ = worker.join();
         }
 
-        if let Err(err) = runtime.seek(target) {
-            eprintln!("seek failed: {err}");
-            return;
+        if let Some(runtime) = self.runtime.take() {
+            // After the join above the worker no longer holds a clone, so
+            // the unwrap succeeds; if it ever fails, the last Arc drop
+            // shuts the runtime down via `EngineRuntime::drop`.
+            if let Ok(mut runtime) = Arc::try_unwrap(runtime) {
+                if let Err(err) = runtime.shutdown() {
+                    eprintln!("playback shutdown failed: {err}");
+                }
+            }
         }
 
-        let follow_up = if self.playing {
-            runtime.play()
-        } else {
-            runtime.pause()
-        };
-        if let Err(err) = follow_up {
-            eprintln!("post-seek state restore failed: {err}");
-        }
+        self.renderer = None;
+        self.window = None;
     }
 
     fn update_title(&self) {
@@ -256,25 +362,14 @@ impl WindowedApp {
     }
 
     fn close(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(mut runtime) = self.runtime.take() {
-            if let Err(err) = runtime.shutdown() {
-                eprintln!("playback shutdown failed: {err}");
-            }
-        }
-
-        self.renderer = None;
-        self.window = None;
+        self.teardown();
         event_loop.exit();
     }
 }
 
 impl Drop for WindowedApp {
     fn drop(&mut self) {
-        if let Some(mut runtime) = self.runtime.take() {
-            let _ = runtime.shutdown();
-        }
-        self.renderer = None;
-        self.window = None;
+        self.teardown();
     }
 }
 
@@ -326,7 +421,13 @@ impl ApplicationHandler<AppEvent> for WindowedApp {
                     PhysicalKey::Code(KeyCode::Escape) | PhysicalKey::Code(KeyCode::KeyQ) => {
                         self.close(event_loop);
                     }
-                    PhysicalKey::Code(KeyCode::Space) => self.toggle_playback(),
+                    PhysicalKey::Code(KeyCode::Space) => {
+                        let next = !self.playing;
+                        if self.send_request(PlayerRequest::TogglePlayback) {
+                            self.playing = next;
+                            self.update_title();
+                        }
+                    }
                     PhysicalKey::Code(KeyCode::ArrowRight) => self.seek_relative(5_000_000),
                     PhysicalKey::Code(KeyCode::ArrowLeft) => self.seek_relative(-5_000_000),
                     _ => {}
@@ -341,7 +442,9 @@ impl ApplicationHandler<AppEvent> for WindowedApp {
 /// library API. Controls: `Space` play/pause, `Left`/`Right` seek -/+5s,
 /// `Q`/`Esc` quit.
 pub fn run_windowed(source: String) -> anyhow::Result<()> {
-    println!("Windowed playback controls: Space = play/pause | Left/Right = seek -/+5s | Q/Esc = quit");
+    println!(
+        "Windowed playback controls: Space = play/pause | Left/Right = seek -/+5s | Q/Esc = quit"
+    );
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let mut app = WindowedApp::new(source, proxy, LatestFrameSlot::new());

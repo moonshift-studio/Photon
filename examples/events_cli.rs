@@ -7,9 +7,7 @@
 
 #[cfg(all(feature = "ffmpeg", feature = "audio"))]
 use media_playback_engine::{
-    audio::CpalAudioOutputConfig,
-    demuxer::MediaSource,
-    engine::EngineBuilder,
+    audio::CpalAudioOutputConfig, demuxer::MediaSource, engine::EngineBuilder,
     events::PlaybackEvent,
 };
 
@@ -70,7 +68,10 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             Ok(PlaybackEvent::Buffering { buffering }) => {
-                println!("[event] Buffering {}", if buffering { "started" } else { "recovered" });
+                println!(
+                    "[event] Buffering {}",
+                    if buffering { "started" } else { "recovered" }
+                );
             }
             Err(_timeout) => {
                 if last_report.elapsed() >= std::time::Duration::from_secs(1) {

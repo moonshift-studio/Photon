@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -32,13 +33,10 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
         .and_then(|device| device.name().ok());
 
     let mut devices = Vec::new();
-    for device in host
-        .output_devices()
-        .map_err(|err| EngineError::Backend {
-            component: "cpal-audio-output",
-            message: format!("failed to enumerate output devices: {err}"),
-        })?
-    {
+    for device in host.output_devices().map_err(|err| EngineError::Backend {
+        component: "cpal-audio-output",
+        message: format!("failed to enumerate output devices: {err}"),
+    })? {
         let name = device.name().map_err(|err| EngineError::Backend {
             component: "cpal-audio-output",
             message: format!("failed to query output device name: {err}"),
@@ -58,20 +56,19 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
 fn resolve_output_device(device_name: Option<&str>) -> Result<cpal::Device> {
     let host = cpal::default_host();
     let Some(wanted) = device_name else {
-        return host.default_output_device().ok_or_else(|| EngineError::Backend {
-            component: "cpal-audio-output",
-            message: "no default output audio device available".to_string(),
-        });
+        return host
+            .default_output_device()
+            .ok_or_else(|| EngineError::Backend {
+                component: "cpal-audio-output",
+                message: "no default output audio device available".to_string(),
+            });
     };
 
     let wanted_lower = wanted.to_lowercase();
-    for device in host
-        .output_devices()
-        .map_err(|err| EngineError::Backend {
-            component: "cpal-audio-output",
-            message: format!("failed to enumerate output devices: {err}"),
-        })?
-    {
+    for device in host.output_devices().map_err(|err| EngineError::Backend {
+        component: "cpal-audio-output",
+        message: format!("failed to enumerate output devices: {err}"),
+    })? {
         if device
             .name()
             .map(|name| name.to_lowercase() == wanted_lower)
@@ -229,6 +226,23 @@ impl CpalAudioOutputSink {
     }
 
     fn push_chunk(&self, chunk: QueuedAudioChunk) -> Result<()> {
+        // The decoder can produce audio faster than the device consumes it.
+        // When the ring is full, wait for the callback to drain a slot instead
+        // of treating backpressure as a fatal error (which would kill the audio
+        // sink and stall the whole pipeline).
+        loop {
+            match self.try_push_chunk(chunk.clone()) {
+                Err(EngineError::QueueFull { .. }) => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Single push attempt: returns `QueueFull` immediately when the ring has
+    /// no free slot, so callers can stay responsive to controls while waiting.
+    fn try_push_chunk(&self, chunk: QueuedAudioChunk) -> Result<()> {
         let (reply_tx, reply_rx) = bounded(1);
         self.command_tx
             .send(OutputCommand::Push {
@@ -265,6 +279,15 @@ impl CpalAudioOutputSink {
 impl AudioFrameSink for CpalAudioOutputSink {
     fn push_audio_frame(&mut self, frame: DecodedAudioFrame) -> Result<()> {
         self.push_chunk(QueuedAudioChunk {
+            pts: frame.pts,
+            sample_rate: frame.sample_rate,
+            channels: frame.channels,
+            samples: frame.samples,
+        })
+    }
+
+    fn try_push_audio_frame(&mut self, frame: DecodedAudioFrame) -> Result<()> {
+        self.try_push_chunk(QueuedAudioChunk {
             pts: frame.pts,
             sample_rate: frame.sample_rate,
             channels: frame.channels,

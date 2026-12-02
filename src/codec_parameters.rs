@@ -90,9 +90,7 @@ impl ParametersSlot {
         self.lock()?.get(key).cloned()
     }
 
-    fn lock(
-        &self,
-    ) -> Option<std::sync::MutexGuard<'_, HashMap<StreamKey, StreamParameters>>> {
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, HashMap<StreamKey, StreamParameters>>> {
         self.0.lock().ok()
     }
 }

@@ -13,13 +13,15 @@ use super::convert::{ChannelOrder, RgbaConfig, RgbaConverter};
 /// Frame scaling filter used during CPU RGBA conversion.
 ///
 /// Re-exported from the feature-independent [`super::convert`] module.
-pub use super::convert::ScalingMode;
+pub use super::convert::{ScalingMode, ToneMappingMode};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VulkanPresentConfig {
     pub vsync: bool,
     pub clear_color: [u8; 4],
     pub scaling: ScalingMode,
+    /// HDR to SDR treatment for HDR10/HLG frames during CPU conversion.
+    pub tone_mapping: ToneMappingMode,
 }
 
 impl Default for VulkanPresentConfig {
@@ -28,6 +30,7 @@ impl Default for VulkanPresentConfig {
             vsync: true,
             clear_color: [0, 0, 0, 255],
             scaling: ScalingMode::default(),
+            tone_mapping: ToneMappingMode::default(),
         }
     }
 }
@@ -142,15 +145,14 @@ impl VulkanPresentRenderer {
         let surface_info = vk::Win32SurfaceCreateInfoKHR::default()
             .hwnd(hwnd)
             .hinstance(hinstance);
-        let surface = match unsafe {
-            win32_surface_loader.create_win32_surface(&surface_info, None)
-        } {
-            Ok(surface) => surface,
-            Err(err) => {
-                unsafe { instance.destroy_instance(None) };
-                return Err(vk_error("create Win32 Vulkan surface", err));
-            }
-        };
+        let surface =
+            match unsafe { win32_surface_loader.create_win32_surface(&surface_info, None) } {
+                Ok(surface) => surface,
+                Err(err) => {
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(vk_error("create Win32 Vulkan surface", err));
+                }
+            };
 
         let (physical_device, queue_family_index) =
             match pick_physical_device(&instance, &surface_loader, surface) {
@@ -246,6 +248,7 @@ impl VulkanPresentRenderer {
             clear_color: config.clear_color,
             scaling: config.scaling,
             channel_order,
+            tone_mapping: config.tone_mapping,
         })?;
 
         Ok(Self {
@@ -337,13 +340,12 @@ impl VulkanPresentRenderer {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|err| vk_error("recreate render-finished semaphores", err))?;
 
-        let (staging_buffer, staging_memory, staging_mapped, staging_size) =
-            create_staging_buffer(
-                &self.instance,
-                &self.device,
-                self.physical_device,
-                self.extent,
-            )?;
+        let (staging_buffer, staging_memory, staging_mapped, staging_size) = create_staging_buffer(
+            &self.instance,
+            &self.device,
+            self.physical_device,
+            self.extent,
+        )?;
         self.staging_buffer = staging_buffer;
         self.staging_memory = staging_memory;
         self.staging_mapped = staging_mapped;
@@ -354,6 +356,7 @@ impl VulkanPresentRenderer {
             clear_color: self.config.clear_color,
             scaling: self.config.scaling,
             channel_order: channel_order_for(resources.format),
+            tone_mapping: self.config.tone_mapping,
         })?;
 
         Ok(())
@@ -376,11 +379,7 @@ impl VulkanPresentRenderer {
 
         let byte_count = rgba.len().min(self.staging_size as usize);
         unsafe {
-            ptr::copy_nonoverlapping(
-                rgba.as_ptr(),
-                self.staging_mapped,
-                byte_count,
-            );
+            ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging_mapped, byte_count);
         }
 
         unsafe {
@@ -518,7 +517,10 @@ impl VulkanPresentRenderer {
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
-        let present_result = unsafe { self.swapchain_loader.queue_present(self.queue, &present_info) };
+        let present_result = unsafe {
+            self.swapchain_loader
+                .queue_present(self.queue, &present_info)
+        };
 
         match present_result {
             Ok(_) => {}
@@ -571,7 +573,8 @@ impl Drop for VulkanPresentRenderer {
                 self.device.destroy_command_pool(self.command_pool, None);
             }
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
             }
 
             self.device.destroy_device(None);
@@ -597,7 +600,8 @@ fn pick_physical_device(
         }
 
         let properties = unsafe { instance.get_physical_device_properties(device) };
-        let queue_families = unsafe { instance.get_physical_device_queue_family_properties(device) };
+        let queue_families =
+            unsafe { instance.get_physical_device_queue_family_properties(device) };
 
         for (index, family) in queue_families.iter().enumerate() {
             if !family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
@@ -605,11 +609,7 @@ fn pick_physical_device(
             }
 
             let present_supported = unsafe {
-                surface_loader.get_physical_device_surface_support(
-                    device,
-                    index as u32,
-                    surface,
-                )
+                surface_loader.get_physical_device_surface_support(device, index as u32, surface)
             }
             .unwrap_or(false);
 
@@ -797,9 +797,7 @@ fn choose_extent(
     }
 }
 
-fn choose_composite_alpha(
-    supported: vk::CompositeAlphaFlagsKHR,
-) -> vk::CompositeAlphaFlagsKHR {
+fn choose_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
     for candidate in [
         vk::CompositeAlphaFlagsKHR::OPAQUE,
         vk::CompositeAlphaFlagsKHR::INHERIT,

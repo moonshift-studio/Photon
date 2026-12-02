@@ -1,8 +1,15 @@
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
-use crate::{core::MediaTime, engine::PlaybackState, error::Result};
+use crate::{
+    core::{MediaTime, StreamKind},
+    engine::PlaybackState,
+    error::Result,
+};
 
 /// A decoded subtitle cue with its display window on the media timeline.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,10 +46,23 @@ pub struct MediaInfo {
     pub source_uri: String,
     /// Total duration of the source in microseconds, when known.
     pub duration_micros: Option<i64>,
+    /// Timestamp of the first decodable sample in microseconds, when the
+    /// container starts at a nonzero position (MPEG-TS, edit lists). Seeks
+    /// are clamped to this so the engine never waits for frames before the
+    /// actual start of content.
+    pub start_time_micros: Option<i64>,
+    /// PTS of the selected video stream's first packet, when it is later
+    /// than timestamp 0. Recordings commonly open with an audio-only lead-in
+    /// or a late first keyframe; seeking "to zero" can only ever show the
+    /// video stream's first frame, so targets are clamped to this as well.
+    pub video_start_micros: Option<i64>,
     /// Primary video stream, when present.
     pub video: Option<VideoStreamInfo>,
     /// Primary audio stream, when present.
     pub audio: Option<AudioStreamInfo>,
+    /// Every selectable video/audio/subtitle stream in the source, in
+    /// stream-index order.
+    pub streams: Vec<StreamInfo>,
 }
 
 impl MediaInfo {
@@ -50,6 +70,31 @@ impl MediaInfo {
     pub fn duration(&self) -> Option<MediaTime> {
         self.duration_micros.map(MediaTime::from_micros)
     }
+
+    /// Start of content as a [`MediaTime`] value, when nonzero.
+    pub fn start_time(&self) -> Option<MediaTime> {
+        self.start_time_micros.map(MediaTime::from_micros)
+    }
+
+    /// PTS of the selected video stream's first packet, when later than 0.
+    pub fn video_start(&self) -> Option<MediaTime> {
+        self.video_start_micros.map(MediaTime::from_micros)
+    }
+}
+
+/// One selectable stream in a loaded source.
+///
+/// Exposed so consumers can offer track menus; pass the chosen indices back
+/// through [`crate::demuxer::MediaSource::with_stream_selection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub stream_index: usize,
+    pub kind: StreamKind,
+    pub codec: Option<String>,
+    /// Container language tag (usually ISO 639-2), when present.
+    pub language: Option<String>,
+    /// Container stream title, when present.
+    pub title: Option<String>,
 }
 
 /// Metadata for a video stream.
@@ -89,15 +134,10 @@ pub enum PlaybackEvent {
     /// The demuxer reached the end of the current source.
     Ended,
     /// A seek request finished applying (demux, decode, and output flushed).
-    Seeked {
-        target: MediaTime,
-    },
+    Seeked { target: MediaTime },
     /// A source failed to open. The runtime stays usable; the previous state
     /// is preserved.
-    LoadFailed {
-        source: String,
-        message: String,
-    },
+    LoadFailed { source: String, message: String },
     /// A pipeline worker terminated with an error during playback.
     WorkerError {
         worker: &'static str,
@@ -107,9 +147,7 @@ pub enum PlaybackEvent {
     SubtitleCue(SubtitleCue),
     /// Frame production stalled while playing (e.g. a slow or network source)
     /// and/or recovered. `buffering: true` marks the start of a stall.
-    Buffering {
-        buffering: bool,
-    },
+    Buffering { buffering: bool },
 }
 
 /// Shared slot holding the latest probed [`MediaInfo`].
@@ -125,10 +163,7 @@ pub struct EventSink {
 impl EventSink {
     /// Creates a sink that forwards events and records probed media info.
     pub fn new(events: Sender<PlaybackEvent>, media_info: MediaInfoSlot) -> Self {
-        Self {
-            events,
-            media_info,
-        }
+        Self { events, media_info }
     }
 
     /// Publishes an event to all subscribers.

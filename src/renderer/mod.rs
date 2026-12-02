@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub use convert::{
-    ChannelOrder, RgbaConfig, RgbaConverter, ScalingMode, convert_frame_to_rgba,
+    ChannelOrder, RgbaConfig, RgbaConverter, ScalingMode, ToneMappingMode, convert_frame_to_rgba,
 };
 
 #[cfg(feature = "vulkan")]

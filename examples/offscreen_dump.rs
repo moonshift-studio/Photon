@@ -96,7 +96,11 @@ fn run() -> anyhow::Result<()> {
 
 /// Writes a 32bpp BI_RGB top-down BMP (negative height), zero dependencies.
 #[cfg(feature = "ffmpeg")]
-fn write_bmp(path: &std::path::Path, rgba: &[u8], (width, height): (u32, u32)) -> anyhow::Result<()> {
+fn write_bmp(
+    path: &std::path::Path,
+    rgba: &[u8],
+    (width, height): (u32, u32),
+) -> anyhow::Result<()> {
     let pixel_bytes = rgba.len();
     let file_size = 54_u32 + pixel_bytes as u32;
 

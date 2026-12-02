@@ -2,7 +2,11 @@ mod builder;
 mod runtime;
 mod state;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded};
 
@@ -73,6 +77,9 @@ pub enum EngineTick {
         pts: MediaTime,
         late_by: Duration,
     },
+    Pacing {
+        delay: Duration,
+    },
     Wait(Duration),
     ShutdownRequested,
 }
@@ -83,6 +90,61 @@ pub struct PlaybackEngine {
     clock: Arc<MasterClock>,
     channels: EngineChannels,
     pending_video: Option<DecodedVideoFrame>,
+    /// Active right after a seek: frames far from the seek target are stale
+    /// pipeline residue (decoded from pre-seek packets that raced the
+    /// seek-epoch update) and are dropped until a frame near the target
+    /// renders, so they cannot park pacing on a multi-second `Wait`.
+    seek_settle: Option<SeekSettle>,
+}
+
+/// How far from the seek target a frame may sit and still count as fresh.
+/// Pre-target frames decoded to establish the reference chain are dropped
+/// by this check until playback reaches the target.
+const SEEK_SETTLE_TOLERANCE: Duration = Duration::from_millis(500);
+/// Wall-clock safety bound so settle mode can never wedge on paused or
+/// pathological content. Normally the settle ends much earlier: either a
+/// frame near the target renders, or the playback clock advances past the
+/// target region.
+const SEEK_SETTLE_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+struct SeekSettle {
+    target: MediaTime,
+    deadline: Instant,
+}
+
+impl SeekSettle {
+    /// The settle ends when a frame near the target rendered (checked by the
+    /// caller), when the playback clock moved past the target region —
+    /// waiting longer cannot help — or when the wall-clock safety bound
+    /// expires.
+    ///
+    /// A pure wall-clock expiry is not enough: stale pre-seek frames can
+    /// leak seconds past the target, and a frame that is "early" relative to
+    /// the freshly anchored clock would otherwise park the pacing loop for
+    /// that entire lead in real time — a multi-second freeze per leaked
+    /// frame under fast scrubbing.
+    fn expired(&self, clock: &MasterClock) -> bool {
+        if Instant::now() >= self.deadline {
+            return true;
+        }
+        let now_pts = clock.current_pts().as_micros();
+        let target = self.target.as_micros();
+        now_pts > target + (SEEK_SETTLE_TOLERANCE.as_micros() as i64)
+            || now_pts < target - (SEEK_SETTLE_TOLERANCE.as_micros() as i64)
+    }
+
+    fn near_target(&self, pts: MediaTime) -> bool {
+        let delta = pts
+            .as_micros()
+            .saturating_sub(self.target.as_micros())
+            .abs();
+        delta <= duration_to_micros(SEEK_SETTLE_TOLERANCE)
+    }
+}
+
+fn duration_to_micros(duration: Duration) -> i64 {
+    duration.as_micros().min(i64::MAX as u128) as i64
 }
 
 impl PlaybackEngine {
@@ -93,6 +155,7 @@ impl PlaybackEngine {
             clock,
             channels,
             pending_video: None,
+            seek_settle: None,
         }
     }
 
@@ -117,10 +180,29 @@ impl PlaybackEngine {
         }
 
         if self.state != PlaybackState::Playing {
+            if self.state == PlaybackState::Seeking {
+                // While the seek flush chain runs, the engine deliberately
+                // stops consuming: the video decoder parks on a full
+                // decoded-video channel while still supervising its control
+                // channel, so it answers the flush `EngineRuntime::seek`
+                // blocks on, and pre-seek frames queued ahead of post-seek
+                // ones are dropped by the settle/clock filters afterwards.
+                // Yield instead of hot-spinning until the follow-up state
+                // command lands.
+                thread::sleep(Duration::from_millis(1));
+                return Ok(EngineTick::Idle);
+            }
+            // Paused scrubbing: a seek leaves the engine paused with an
+            // active settle window while the demuxer emits just enough
+            // packets to satisfy the seek. Render the first frame near the
+            // seek target so the picture follows the scrub, then idle again.
+            if self.state == PlaybackState::Paused && self.seek_settle.is_some() {
+                return self.drive_video_flow(max_wait, true);
+            }
             return Ok(EngineTick::Idle);
         }
 
-        self.drive_video_flow(max_wait)
+        self.drive_video_flow(max_wait, false)
     }
 
     fn drain_commands(&mut self) -> Result<Option<EngineTick>> {
@@ -161,6 +243,7 @@ impl PlaybackEngine {
         match command {
             EngineCommand::Load { source: _ } => {
                 self.pending_video = None;
+                self.seek_settle = None;
                 self.clock.seek(MediaTime::ZERO);
                 self.clock.pause();
             }
@@ -169,9 +252,14 @@ impl PlaybackEngine {
             EngineCommand::Seek { target } => {
                 self.pending_video = None;
                 self.clock.seek(target);
+                self.seek_settle = Some(SeekSettle {
+                    target,
+                    deadline: Instant::now() + SEEK_SETTLE_WINDOW,
+                });
             }
             EngineCommand::Stop => {
                 self.pending_video = None;
+                self.seek_settle = None;
                 self.clock.pause();
                 self.clock.seek(MediaTime::ZERO);
             }
@@ -182,7 +270,7 @@ impl PlaybackEngine {
         Ok(())
     }
 
-    fn drive_video_flow(&mut self, max_wait: Duration) -> Result<EngineTick> {
+    fn drive_video_flow(&mut self, max_wait: Duration, priming: bool) -> Result<EngineTick> {
         if self.pending_video.is_none() {
             match self.channels.decoded_video_rx.recv_timeout(max_wait) {
                 Ok(frame) => self.pending_video = Some(frame),
@@ -200,8 +288,56 @@ impl PlaybackEngine {
         };
 
         let pts = frame.pts;
+        let mut settle = self.seek_settle.take();
+        if let Some(active) = settle {
+            if active.expired(&self.clock) {
+                settle = None;
+            } else {
+                self.seek_settle = Some(active);
+            }
+        }
+
+        if priming {
+            // The clock is parked at the seek target while paused, so the
+            // usual early/late classification would never resolve: a frame
+            // slightly ahead of a paused clock is "early" forever. Render
+            // the first frame within the settle tolerance of the target and
+            // drop the reference-chain residue on either side of it.
+            if settle.is_some_and(|active| active.near_target(pts)) {
+                    self.seek_settle = None;
+                self.channels
+                    .renderer_video_tx
+                    .send(frame.into())
+                    .map_err(|_| EngineError::ChannelDisconnected {
+                        channel: "engine -> renderer video channel",
+                    })?;
+                return Ok(EngineTick::FrameQueued { pts });
+            }
+            return Ok(EngineTick::FrameDropped {
+                pts,
+                late_by: Duration::ZERO,
+            });
+        }
+
+        let dropped_while_settling = |pts: MediaTime, settle: Option<&SeekSettle>| {
+            settle
+                .filter(|settle| !settle.near_target(pts))
+                .map(|settle| {
+                    let lead = pts
+                        .as_micros()
+                        .saturating_sub(settle.target.as_micros())
+                        .max(0);
+                    Duration::from_micros(lead as u64)
+                })
+        };
+
         match self.clock.classify_video_pts(pts) {
             FrameSyncAction::RenderNow => {
+                if let Some(lead) = dropped_while_settling(pts, settle.as_ref()) {
+                    return Ok(EngineTick::FrameDropped { pts, late_by: lead });
+                }
+                // First frame near the target: the seek has settled.
+                self.seek_settle = None;
                 self.channels
                     .renderer_video_tx
                     .send(frame.into())
@@ -211,8 +347,11 @@ impl PlaybackEngine {
                 Ok(EngineTick::FrameQueued { pts })
             }
             FrameSyncAction::Wait(delay) => {
+                if let Some(lead) = dropped_while_settling(pts, settle.as_ref()) {
+                    return Ok(EngineTick::FrameDropped { pts, late_by: lead });
+                }
                 self.pending_video = Some(frame);
-                Ok(EngineTick::Wait(delay))
+                Ok(EngineTick::Pacing { delay })
             }
             FrameSyncAction::DropLate { late_by } => Ok(EngineTick::FrameDropped { pts, late_by }),
         }

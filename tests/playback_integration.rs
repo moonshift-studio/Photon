@@ -76,7 +76,9 @@ fn ffmpeg_playback_delivers_decoded_frames() {
         }
     }
 
-    runtime.shutdown().expect("runtime should shut down cleanly");
+    runtime
+        .shutdown()
+        .expect("runtime should shut down cleanly");
 }
 
 #[test]
@@ -188,10 +190,15 @@ fn ffmpeg_load_failure_emits_load_failed_event() {
         }
     }
 
-    assert!(got_load_failed, "LoadFailed should be emitted for bad sources");
+    assert!(
+        got_load_failed,
+        "LoadFailed should be emitted for bad sources"
+    );
 
     // The runtime must survive the failure.
-    runtime.shutdown().expect("shutdown after load failure should be clean");
+    runtime
+        .shutdown()
+        .expect("shutdown after load failure should be clean");
 }
 
 #[test]
@@ -230,7 +237,10 @@ fn subtitle_cues_decode_from_srt() {
         }
     }
 
-    assert!(cues.len() >= 2, "expected at least 2 subtitle cues, got {cues:?}");
+    assert!(
+        cues.len() >= 2,
+        "expected at least 2 subtitle cues, got {cues:?}"
+    );
     assert!(cues[0].text.contains("Hello cue one"), "{:?}", cues[0].text);
     assert!(
         cues.iter().any(|cue| cue.text.contains("Second cue line")),
@@ -238,7 +248,10 @@ fn subtitle_cues_decode_from_srt() {
     );
 
     // Exact cue windows in microseconds (SRT fixture is in milliseconds).
-    let first = cues.iter().find(|cue| cue.text.contains("Hello cue one")).expect("first cue");
+    let first = cues
+        .iter()
+        .find(|cue| cue.text.contains("Hello cue one"))
+        .expect("first cue");
     assert_eq!(first.start_micros, 0, "{first:?}");
     assert_eq!(first.end_micros, 1_000_000, "{first:?}");
     let second = cues

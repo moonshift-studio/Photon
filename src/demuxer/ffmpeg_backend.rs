@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use ffmpeg_next as ffmpeg;
@@ -7,10 +7,10 @@ use crate::{
     codec_parameters::{ParametersSlot, StreamKey, StreamParameters},
     core::{Base, MediaTime, StreamKind},
     error::{EngineError, Result},
-    events::{AudioStreamInfo, EventSink, MediaInfo, PlaybackEvent, VideoStreamInfo},
+    events::{AudioStreamInfo, EventSink, MediaInfo, PlaybackEvent, StreamInfo, VideoStreamInfo},
 };
 
-use super::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource};
+use super::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, StreamSelection};
 
 #[derive(Debug, Clone)]
 pub struct FfmpegDemuxerConfig {
@@ -62,6 +62,14 @@ impl DemuxerWorker for FfmpegDemuxer {
         let mut active_input: Option<ActiveInput> = None;
         let mut playing = false;
         let mut seek_target: Option<MediaTime> = None;
+        let mut seek_epoch: u64 = 0;
+        // Set by `Seek`, cleared by `ResumeAfterSeek` (and Stop/Load): the
+        // demuxer emits nothing while held, so the runtime's synchronous
+        // flush chain always operates on a quiet pipeline. Without this,
+        // post-seek packets could race the flushes and lose the keyframe
+        // the decoders need, freezing the picture until the next one.
+        let mut hold_packets = false;
+        let read_errors = crate::error::ErrorLogger::default();
 
         loop {
             match control_rx.try_recv() {
@@ -71,6 +79,8 @@ impl DemuxerWorker for FfmpegDemuxer {
                         &mut active_input,
                         &mut playing,
                         &mut seek_target,
+                        &mut seek_epoch,
+                        &mut hold_packets,
                         &event_sink,
                         &self.config.parameters_slot,
                     )? {
@@ -86,7 +96,12 @@ impl DemuxerWorker for FfmpegDemuxer {
                 }
             }
 
-            if !playing {
+            // Park while no packets should be emitted: held (mid-seek flush),
+            // paused without a pending seek, or with no source at all. A
+            // pending seek target while paused means paused scrubbing: the
+            // demuxer emits exactly the packets needed to satisfy the seek
+            // so the target frame gets decoded and rendered, then parks.
+            if hold_packets || (!playing && seek_target.is_none()) {
                 match control_rx.recv_timeout(self.config.idle_wait) {
                     Ok(control) => {
                         if apply_control(
@@ -94,6 +109,8 @@ impl DemuxerWorker for FfmpegDemuxer {
                             &mut active_input,
                             &mut playing,
                             &mut seek_target,
+                            &mut seek_epoch,
+                            &mut hold_packets,
                             &event_sink,
                             &self.config.parameters_slot,
                         )? {
@@ -112,46 +129,237 @@ impl DemuxerWorker for FfmpegDemuxer {
 
             let Some(active) = active_input.as_mut() else {
                 playing = false;
+                seek_target = None;
                 continue;
             };
 
-            match active.next_packet(self.config.max_packet_size_bytes)? {
-                Some(packet) => {
-                    if let Some(target) = seek_target {
-                        let packet_pts = packet.pts.unwrap_or(MediaTime::ZERO);
-                        if packet_pts.as_micros() < target.as_micros() {
-                            continue;
-                        }
-                        seek_target = None;
-                    }
-
-                    packet_tx
-                        .send(packet)
-                        .map_err(|_| EngineError::ChannelDisconnected {
-                            channel: "demux -> decoder packet channel",
-                        })?;
-                }
-                None => {
+            let packet = match active.next_packet(self.config.max_packet_size_bytes, seek_epoch) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
                     playing = false;
                     event_sink.send(PlaybackEvent::Ended);
+                    continue;
+                }
+                Err(read_err) => {
+                    // A read error (corrupt packet, IO hiccup) must not kill
+                    // the demuxer thread and with it the whole pipeline: log
+                    // it, yield briefly so a persistent failure cannot
+                    // hot-spin, and keep the session alive.
+                    read_errors.report(&format!(
+                        "demux read from '{}' failed (continuing): {read_err}",
+                        active.source_uri
+                    ));
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            };
+
+            if let Some(target) = seek_target {
+                let packet_pts = packet.pts.unwrap_or(MediaTime::ZERO);
+                // Video packets before the target are still sent: the
+                // decoder needs the keyframe and its reference chain to
+                // decode anything after the seek (dropping them makes HEVC
+                // fail with "Could not find ref with POC" and grind through
+                // undecodable frames). The engine hides pre-target video
+                // frames instead. Audio/subtitle frames are independent, so
+                // they are skipped up to the target.
+                if packet.stream_kind != StreamKind::Video
+                    && packet_pts.as_micros() < target.as_micros()
+                {
+                    continue;
+                }
+                // The seek is satisfied only once the read has led the
+                // target by [`SEEK_PRIME_LEAD_MICROS`]: codecs reorder
+                // output through a multi-frame buffer, so the frame at the
+                // target is emitted only after later packets are decoded
+                // too. Only a video packet clears the pending seek (audio
+                // interleaving must not end the read burst before the video
+                // reference chain made it out); sources without a selected
+                // video stream satisfy the seek on their first at/after
+                // packet.
+                let satisfies = packet_pts.as_micros()
+                    >= target.as_micros() + SEEK_PRIME_LEAD_MICROS;
+                let clears_seek =
+                    satisfies && (packet.stream_kind == StreamKind::Video
+                        || active.selected.video.is_none());
+                if clears_seek {
+                    seek_target = None;
+                }
+            }
+
+            // Supervised send: never park on a full packet channel without
+            // watching the control channel, or a burst of post-seek packets
+            // could keep a queued Seek/Pause/Stop waiting for seconds.
+            let mut packet = packet;
+            loop {
+                match packet_tx.send_timeout(packet, Duration::from_millis(10)) {
+                    Ok(()) => break,
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
+                        packet = returned;
+                        match control_rx.try_recv() {
+                            Ok(control) => {
+                                let stop = apply_control(
+                                    control,
+                                    &mut active_input,
+                                    &mut playing,
+                                    &mut seek_target,
+                                    &mut seek_epoch,
+                                    &mut hold_packets,
+                                    &event_sink,
+                                    &self.config.parameters_slot,
+                                )?;
+                                // Seek/Pause take effect immediately: drop
+                                // the in-flight packet (it is stale from the
+                                // pre-control position) and re-evaluate the
+                                // loop gates.
+                                if stop {
+                                    return Ok(());
+                                }
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => {
+                                return Err(EngineError::ChannelDisconnected {
+                                    channel: "demux control channel",
+                                });
+                            }
+                        }
+                    }
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                        return Err(EngineError::ChannelDisconnected {
+                            channel: "demux -> dispatch packet channel",
+                        });
+                    }
                 }
             }
         }
     }
 }
 
+/// Active stream selection, mirroring [`probe_media_info`]. Demuxing every
+/// audio stream would feed multiple overlapping timelines into the single
+/// audio sink, which drains the ring at twice the intended rate.
+#[derive(Debug, Clone, Copy, Default)]
+struct SelectedStreams {
+    video: Option<usize>,
+    audio: Option<usize>,
+    subtitle: Option<usize>,
+}
+
+impl SelectedStreams {
+    fn from_input(input: &ffmpeg::format::context::Input, selection: &StreamSelection) -> Self {
+        let available: Vec<(usize, ffmpeg::media::Type)> = input
+            .streams()
+            .map(|stream| (stream.index(), stream.parameters().medium()))
+            .filter(|(_, medium)| map_stream_kind(*medium).is_some())
+            .collect();
+
+        Self::resolve(selection, &available)
+    }
+
+    /// Applies an explicit selection over the available streams. A requested
+    /// index that does not name a stream of the matching kind falls back to
+    /// the first stream of that kind; kinds with no stream stay `None`.
+    fn resolve(requested: &StreamSelection, available: &[(usize, ffmpeg::media::Type)]) -> Self {
+        let pick = |want: Option<usize>, medium: ffmpeg::media::Type| -> Option<usize> {
+            if let Some(index) = want {
+                if available
+                    .iter()
+                    .any(|(index_available, kind)| *index_available == index && *kind == medium)
+                {
+                    return Some(index);
+                }
+            }
+
+            available
+                .iter()
+                .find(|(_, kind)| *kind == medium)
+                .map(|(index, _)| *index)
+        };
+
+        Self {
+            video: pick(requested.video, ffmpeg::media::Type::Video),
+            audio: pick(requested.audio, ffmpeg::media::Type::Audio),
+            subtitle: pick(requested.subtitle, ffmpeg::media::Type::Subtitle),
+        }
+    }
+
+    fn includes(&self, kind: StreamKind, index: usize) -> bool {
+        let selected = match kind {
+            StreamKind::Video => self.video,
+            StreamKind::Audio => self.audio,
+            StreamKind::Subtitle => self.subtitle,
+        };
+        selected == Some(index)
+    }
+}
+
 struct ActiveInput {
     source_uri: Arc<str>,
     input: ffmpeg::format::context::Input,
+    selected: SelectedStreams,
+    selection: StreamSelection,
+    /// PTS of the selected video stream's first packet, when it is later
+    /// than the container start. Recordings commonly begin with
+    /// audio-only lead-in (or a late first keyframe): the earliest decodable
+    /// video frame sits seconds past timestamp 0, and a seek clamped only to
+    /// the container start would target a position no video frame ever
+    /// reaches — freezing the settle filter and paused scrubbing.
+    video_start: Option<MediaTime>,
 }
+
+/// Upper bounds for the video-start scan so a pathological source (audio
+/// hours long before the first video packet) cannot stall `open`.
+const VIDEO_START_MAX_PACKETS: usize = 512;
+const VIDEO_START_MAX_LEAD_MICROS: i64 = 5_000_000;
+
+/// How far past a seek target the pending-seek read burst must reach before
+/// the seek counts as satisfied.
+///
+/// H.264/HEVC decoders buffer decoded frames for B-frame reordering
+/// (`has_b_frames`, commonly 8-32 frames), so the frame AT the target only
+/// emerges after several *following* packets are decoded. A burst that stops
+/// at the first packet at/after the target feeds the decoder the keyframe
+/// and nothing else — the target frame stays trapped in the reorder buffer
+/// and paused scrubbing renders nothing. Reading ~1s of lead guarantees the
+/// reorder buffer flushes past the target.
+const SEEK_PRIME_LEAD_MICROS: i64 = 1_000_000;
 
 impl ActiveInput {
     fn open(source: MediaSource) -> Result<Self> {
         let source_uri: Arc<str> = Arc::from(source.uri);
-        let input = ffmpeg::format::input(&*source_uri).map_err(|err| {
+        let selection = source.stream_selection;
+        let mut input = ffmpeg::format::input(&*source_uri).map_err(|err| {
             backend_error(format!("failed to open media source '{source_uri}': {err}"))
         })?;
-        Ok(Self { source_uri, input })
+        let selected = SelectedStreams::from_input(&input, &selection);
+        // Only scan when a video stream is selected: the scan reads packets
+        // (then rewinds), which would otherwise consume an entire
+        // video-less source (SRT subtitles, WAV audio) without purpose.
+        let video_start = if selected.video.is_some() {
+            let probed = scan_video_start(&mut input, &selected);
+            if probed.is_some() {
+                // The scan consumed packets; rewind to a clean read position.
+                if rewind_to_start(&mut input).is_err() {
+                    input = ffmpeg::format::input(&*source_uri).map_err(|err| {
+                        backend_error(format!(
+                            "failed to reopen media source '{source_uri}' after the \
+                             video-start scan: {err}"
+                        ))
+                    })?;
+                }
+            }
+            probed
+        } else {
+            None
+        };
+        Ok(Self {
+            source_uri,
+            input,
+            selected,
+            selection,
+            video_start,
+        })
     }
 
     fn reopen(&mut self) -> Result<()> {
@@ -161,23 +369,74 @@ impl ActiveInput {
                 self.source_uri
             ))
         })?;
+        self.selected = SelectedStreams::from_input(&self.input, &self.selection);
         Ok(())
     }
 
-    /// Seeks backward to the keyframe at or before `target` (microseconds).
-    fn seek_backward(&mut self, target: MediaTime) -> Result<()> {
-        self.reopen()?;
-        self.input
-            .seek(target.as_micros(), i64::MIN..target.as_micros())
-            .map_err(|err| {
-                backend_error(format!(
-                    "failed to seek media source '{}': {err}",
-                    self.source_uri
-                ))
-            })
+    /// Format-level start time in microseconds, when positive. Containers
+    /// like MPEG-TS or MP4 files with edit lists often start at a nonzero
+    /// timestamp; seeks before it are rejected by `avformat_seek_file`.
+    fn format_start_time_micros(&self) -> Option<i64> {
+        Self::format_start_time_micros_for(&self.input)
     }
 
-    fn next_packet(&mut self, max_packet_size_bytes: usize) -> Result<Option<DemuxedPacket>> {
+    fn format_start_time_micros_for(input: &ffmpeg::format::context::Input) -> Option<i64> {
+        let raw = unsafe { (*input.as_ptr()).start_time };
+        if raw > 0 {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+
+    /// Earliest timestamp a seek can meaningfully land on: the later of the
+    /// container start time and the selected video stream's first packet.
+    fn seek_floor_micros(&self) -> Option<i64> {
+        [
+            self.video_start.as_ref().map(|pts| pts.as_micros()),
+            self.format_start_time_micros(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    /// Seeks backward to the keyframe at or before `target` (microseconds).
+    ///
+    /// Seeks the already-open input directly (a reopen here would add a full
+    /// open+probe round-trip to every scrub and stall arrow-key bursts). Only
+    /// a failed seek falls back to a reopen, which restores the known-good
+    /// start-of-file read position.
+    fn seek_backward(&mut self, target: MediaTime) -> Result<()> {
+        // Clamp into the source timeline: seeking before start_time fails on
+        // some containers and used to leave the engine settling against a
+        // target position no frame ever reaches.
+        let effective = match self.seek_floor_micros() {
+            Some(floor) if floor > target.as_micros() => MediaTime::from_micros(floor),
+            _ => target,
+        };
+        if self
+            .input
+            .seek(effective.as_micros(), i64::MIN..effective.as_micros())
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        // Some sources reject seeks before their start time (nonzero
+        // start_time, e.g. MPEG-TS). A failed avformat seek leaves the read
+        // position undefined, and dropping the source here would kill
+        // playback for the rest of the session; the reopen below restores
+        // that known-good state and lets playback continue from the
+        // beginning.
+        self.reopen()
+    }
+
+    fn next_packet(
+        &mut self,
+        max_packet_size_bytes: usize,
+        seek_epoch: u64,
+    ) -> Result<Option<DemuxedPacket>> {
         loop {
             let mut packets = self.input.packets();
             let Some((stream, packet)) = packets.next() else {
@@ -187,6 +446,10 @@ impl ActiveInput {
             let Some(stream_kind) = map_stream_kind(stream.parameters().medium()) else {
                 continue;
             };
+
+            if !self.selected.includes(stream_kind, stream.index()) {
+                continue;
+            }
 
             let payload = packet
                 .data()
@@ -217,16 +480,23 @@ impl ActiveInput {
                 dts,
                 duration,
                 payload,
+                seek_epoch,
             }));
         }
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the loop state is a flat set of mutable locals; grouping them into a struct would add indirection without clarity"
+)]
 fn apply_control(
     control: DemuxControl,
     active_input: &mut Option<ActiveInput>,
     playing: &mut bool,
     seek_target: &mut Option<MediaTime>,
+    seek_epoch: &mut u64,
+    hold_packets: &mut bool,
     event_sink: &EventSink,
     parameters_slot: &Option<ParametersSlot>,
 ) -> Result<bool> {
@@ -234,11 +504,13 @@ fn apply_control(
         DemuxControl::Load { source } => {
             *playing = false;
             *seek_target = None;
+            *hold_packets = false;
             let source_uri = source.uri.clone();
 
             match ActiveInput::open(source) {
                 Ok(active) => {
-                    let info = probe_media_info(&active.input, &active.source_uri);
+                    let info =
+                        probe_media_info(&active.input, &active.source_uri, active.video_start);
                     if let Some(slot) = parameters_slot {
                         publish_stream_parameters(slot, &active.input, &active.source_uri);
                     }
@@ -263,13 +535,20 @@ fn apply_control(
             *playing = false;
             Ok(false)
         }
-        DemuxControl::Seek { target } => {
+        DemuxControl::Seek { target, epoch } => {
             *seek_target = Some(target);
+            *seek_epoch = epoch;
+            // Hold every packet until `ResumeAfterSeek`: the runtime flushes
+            // the whole downstream pipeline between the two controls, and a
+            // packet emitted in between could lose the seek's keyframe.
+            *hold_packets = true;
             if let Some(active) = active_input.as_mut() {
                 if let Err(err) = active.seek_backward(target) {
                     let source_uri = active.source_uri.to_string();
                     *active_input = None;
                     *playing = false;
+                    *seek_target = None;
+                    *hold_packets = false;
                     event_sink.send(PlaybackEvent::LoadFailed {
                         source: source_uri,
                         message: err.to_string(),
@@ -278,9 +557,14 @@ fn apply_control(
             }
             Ok(false)
         }
+        DemuxControl::ResumeAfterSeek => {
+            *hold_packets = false;
+            Ok(false)
+        }
         DemuxControl::Stop => {
             *playing = false;
             *seek_target = None;
+            *hold_packets = false;
             *active_input = None;
             Ok(false)
         }
@@ -310,19 +594,44 @@ fn publish_stream_parameters(
 /// Extracts stream metadata directly from the open input, avoiding a decode
 /// round-trip. Field access goes through `AVCodecParameters` because
 /// `ffmpeg-next` does not expose dimensions/sample rates on `Parameters`.
-fn probe_media_info(input: &ffmpeg::format::context::Input, source_uri: &str) -> MediaInfo {
+fn probe_media_info(
+    input: &ffmpeg::format::context::Input,
+    source_uri: &str,
+    video_start: Option<MediaTime>,
+) -> MediaInfo {
     let raw_duration = input.duration();
-    let duration_micros = if raw_duration > 0 { Some(raw_duration) } else { None };
+    let duration_micros = if raw_duration > 0 {
+        Some(raw_duration)
+    } else {
+        None
+    };
 
     let mut video: Option<VideoStreamInfo> = None;
     let mut audio: Option<AudioStreamInfo> = None;
+    let mut streams: Vec<StreamInfo> = Vec::new();
 
     for stream in input.streams() {
         let parameters = stream.parameters();
         let codec_name = parameters.id().name();
         let stream_index = stream.index();
+        let medium = parameters.medium();
+        let kind = match map_stream_kind(medium) {
+            Some(kind) => kind,
+            None => continue,
+        };
 
-        match parameters.medium() {
+        let language = stream.metadata().get("language").map(str::to_string);
+        let title = stream.metadata().get("title").map(str::to_string);
+
+        streams.push(StreamInfo {
+            stream_index,
+            kind,
+            codec: Some(codec_name.to_string()),
+            language,
+            title,
+        });
+
+        match medium {
             ffmpeg::media::Type::Video if video.is_none() => {
                 let (width, height) = unsafe {
                     let raw = parameters.as_ptr();
@@ -360,12 +669,62 @@ fn probe_media_info(input: &ffmpeg::format::context::Input, source_uri: &str) ->
         }
     }
 
+    streams.sort_by_key(|stream| stream.stream_index);
+
     MediaInfo {
         source_uri: source_uri.to_string(),
         duration_micros,
+        start_time_micros: ActiveInput::format_start_time_micros_for(input),
+        video_start_micros: video_start.map(|pts| pts.as_micros()),
         video,
         audio,
+        streams,
     }
+}
+
+/// Reads forward just far enough to find the selected video stream's first
+/// packet, and returns its PTS. Recordings frequently open with an
+/// audio-only lead-in or a late first keyframe, so the earliest decodable
+/// video frame can sit seconds past timestamp 0.
+fn scan_video_start(
+    input: &mut ffmpeg::format::context::Input,
+    selected: &SelectedStreams,
+) -> Option<MediaTime> {
+    let mut packets = input.packets();
+    let mut scanned = 0usize;
+    while scanned < VIDEO_START_MAX_PACKETS {
+        let Some((stream, packet)) = packets.next() else {
+            break;
+        };
+        scanned += 1;
+
+        let Some(stream_kind) = map_stream_kind(stream.parameters().medium()) else {
+            continue;
+        };
+        if !selected.includes(stream_kind, stream.index()) {
+            continue;
+        }
+
+        let pts = packet
+            .pts()
+            .and_then(|value| timestamp_to_media_time(value, stream.time_base()));
+        if stream_kind == StreamKind::Video {
+            return pts;
+        }
+        // Non-video lead-in: give up when it stretches past the bound so a
+        // pathological source cannot stall the open.
+        if pts.is_some_and(|pts| pts.as_micros() > VIDEO_START_MAX_LEAD_MICROS) {
+            break;
+        }
+    }
+    None
+}
+
+/// Rewinds to the first decodable sample after the video-start scan.
+fn rewind_to_start(input: &mut ffmpeg::format::context::Input) -> Result<()> {
+    input
+        .seek(0, i64::MIN..i64::MAX)
+        .map_err(|err| backend_error(format!("failed to rewind after video-start scan: {err}")))
 }
 
 fn rational_to_fps(rate: ffmpeg::Rational) -> Option<f64> {
@@ -424,5 +783,89 @@ fn backend_error(message: String) -> EngineError {
     EngineError::Backend {
         component: "ffmpeg-demuxer",
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ffmpeg_next as ffmpeg;
+
+    use super::SelectedStreams;
+    use crate::{core::StreamKind, demuxer::StreamSelection};
+
+    fn available() -> Vec<(usize, ffmpeg::media::Type)> {
+        vec![
+            (0, ffmpeg::media::Type::Video),
+            (1, ffmpeg::media::Type::Audio),
+            (2, ffmpeg::media::Type::Audio),
+            (3, ffmpeg::media::Type::Subtitle),
+        ]
+    }
+
+    #[test]
+    fn selection_includes_only_one_stream_per_kind() {
+        let selected = SelectedStreams {
+            video: Some(0),
+            audio: Some(1),
+            subtitle: Some(3),
+        };
+
+        assert!(selected.includes(StreamKind::Video, 0));
+        assert!(!selected.includes(StreamKind::Video, 2));
+        assert!(selected.includes(StreamKind::Audio, 1));
+        assert!(!selected.includes(StreamKind::Audio, 2));
+        assert!(selected.includes(StreamKind::Subtitle, 3));
+        assert!(!selected.includes(StreamKind::Subtitle, 4));
+    }
+
+    #[test]
+    fn empty_selection_includes_nothing() {
+        let selected = SelectedStreams::default();
+        assert!(!selected.includes(StreamKind::Video, 0));
+        assert!(!selected.includes(StreamKind::Audio, 0));
+        assert!(!selected.includes(StreamKind::Subtitle, 0));
+    }
+
+    #[test]
+    fn resolve_defaults_to_first_stream_of_each_kind() {
+        let selected = SelectedStreams::resolve(&StreamSelection::default(), &available());
+        assert_eq!(selected.video, Some(0));
+        assert_eq!(selected.audio, Some(1));
+        assert_eq!(selected.subtitle, Some(3));
+    }
+
+    #[test]
+    fn resolve_honors_explicit_indices() {
+        let selection = StreamSelection {
+            audio: Some(2),
+            ..StreamSelection::default()
+        };
+        let selected = SelectedStreams::resolve(&selection, &available());
+        assert_eq!(selected.video, Some(0));
+        assert_eq!(selected.audio, Some(2));
+        assert_eq!(selected.subtitle, Some(3));
+    }
+
+    #[test]
+    fn resolve_falls_back_when_requested_kind_mismatches() {
+        // Index 2 exists, but as audio: the video request falls back to the
+        // first video stream instead of demuxing the wrong medium.
+        let selection = StreamSelection {
+            video: Some(2),
+            audio: Some(9),
+            ..StreamSelection::default()
+        };
+        let selected = SelectedStreams::resolve(&selection, &available());
+        assert_eq!(selected.video, Some(0));
+        assert_eq!(selected.audio, Some(1));
+    }
+
+    #[test]
+    fn resolve_leaves_missing_kinds_unselected() {
+        let video_only = vec![(0, ffmpeg::media::Type::Video)];
+        let selected = SelectedStreams::resolve(&StreamSelection::default(), &video_only);
+        assert_eq!(selected.video, Some(0));
+        assert_eq!(selected.audio, None);
+        assert_eq!(selected.subtitle, None);
     }
 }

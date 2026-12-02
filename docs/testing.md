@@ -1,0 +1,104 @@
+# Testing and CI
+
+## Unit tests
+
+Run the library tests for a given feature set:
+
+```powershell
+cargo test --lib
+cargo test --lib --features audio
+cargo test --lib --features vulkan
+cargo test --lib --features "ffmpeg audio"
+cargo test --lib --features full-stack
+```
+
+Coverage includes:
+
+- State machine transitions (`src/engine/state.rs`)
+- Pipeline routing and stats (`src/engine/runtime.rs`)
+- Clock behavior and frame classification (`src/clock/mod.rs`)
+- Audio clock bridge and sink loop (`src/clock/audio.rs`, `src/audio/mod.rs`)
+- Gain/mute (`src/audio/cpal_output.rs`)
+- Codec parameter slot (`src/codec_parameters.rs`)
+- Color/pixel mapping (`src/decoder/ffmpeg_backend.rs`)
+- Renderer proxy and RGBA conversion (`src/renderer/`)
+
+## Integration tests
+
+`tests/playback_integration.rs` is gated on `feature = "ffmpeg"` and needs a real
+media file via `MEDIA_PLAYBACK_TEST_MEDIA`:
+
+```powershell
+. .\scripts\dev-env.ps1
+$env:MEDIA_PLAYBACK_TEST_MEDIA = "C:\media\sample.mp4"
+cargo test --features ffmpeg --test playback_integration
+```
+
+Tests skip themselves (with a printed notice) when the variable is unset.
+
+What they cover:
+
+| Test | Verifies |
+| --- | --- |
+| `ffmpeg_playback_delivers_decoded_frames` | Decoded frames reach the renderer with valid planes |
+| `ffmpeg_reports_source_stream_rates` | Diagnostic: prints duration and per-stream rates |
+| `ffmpeg_playback_emits_lifecycle_events` | `SourceInfo`, `StateChanged`, `Ended`, metadata getter |
+| `ffmpeg_load_failure_emits_load_failed_event` | Bad sources emit `LoadFailed` and the runtime survives |
+| `subtitle_cues_decode_from_srt` | SRT cues with exact microsecond windows |
+| `audio_only_playback_reaches_end` | Synthesized WAV: no video, audio metadata, EOF, advancing position |
+
+The SRT and WAV tests synthesize fixtures in the temp directory, so only the
+media-file tests need the env var.
+
+## CI
+
+`.github/workflows/ci.yml` has three jobs:
+
+1. **ffmpeg-cache** (Windows) — builds `ffmpeg:x64-windows` once via vcpkg and
+   caches the tree.
+2. **windows** — installs LLVM + pkg-config, then runs
+   `scripts/ci-windows.sh`.
+3. **linux** — clippy/check/test with default features to guard the
+   feature-independent core.
+
+### `scripts/ci-windows.sh`
+
+Single source of truth for Windows CI, also runnable locally:
+
+```powershell
+& 'C:\Program Files\Git\bin\bash.exe' -lc "VCPKG_ROOT='C:\Users\Alpha\vcpkg' ./scripts/ci-windows.sh"
+```
+
+It derives `PATH`/`PKG_CONFIG_PATH`/`LIBCLANG_PATH` from `VCPKG_ROOT` and runs:
+
+```text
+cargo clippy --features full-stack --all-targets -- -D warnings
+cargo check
+cargo test --lib
+cargo test --lib --features audio
+cargo test --lib --features vulkan
+cargo check --features ffmpeg
+cargo test --lib --features "ffmpeg audio"
+cargo test --lib --features full-stack
+cargo check --features full-stack --examples
+cargo test --features full-stack --test playback_integration
+cargo run --features full-stack -- --doctor
+```
+
+## Quick verification checklist
+
+```powershell
+cargo check
+cargo test --lib
+cargo test --lib --features full-stack
+cargo check --features full-stack --examples
+cargo run --features full-stack -- --doctor
+```
+
+## Notes
+
+- Integration tests that decode real media are skipped without the env var, so a
+  green run does not guarantee decode works on your machine. Set
+  `MEDIA_PLAYBACK_TEST_MEDIA` to exercise the real FFmpeg path.
+- The Linux job intentionally does not enable `ffmpeg`/`vulkan`; the windowed
+  path is Windows-specific.

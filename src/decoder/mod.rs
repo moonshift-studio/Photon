@@ -6,7 +6,10 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 mod ffmpeg_backend;
 
 use crate::{
-    core::{Base, ColorRange, ColorSpace, ColorTransfer, HasBase, MediaTime, StreamKind, VideoPixelFormat},
+    core::{
+        Base, ColorRange, ColorSpace, ColorTransfer, HasBase, MediaTime, StreamKind,
+        VideoPixelFormat,
+    },
     demuxer::DemuxedPacket,
     error::{EngineError, Result},
 };
@@ -31,7 +34,9 @@ impl SubtitleDecoderWorker for NoopSubtitleDecoder {
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::SetSource { .. })
+                | Ok(DecoderControl::Flush)
+                | Ok(DecoderControl::SetSeekEpoch { .. }) => continue,
                 Ok(DecoderControl::FlushAndSync { reply_tx }) => {
                     let _ = reply_tx.send(Ok(()));
                     continue;
@@ -212,9 +217,19 @@ impl HasBase for DecodedAudioFrame {
 
 #[derive(Debug, Clone)]
 pub enum DecoderControl {
-    SetSource { source_uri: Arc<str> },
+    SetSource {
+        source_uri: Arc<str>,
+    },
     Flush,
-    FlushAndSync { reply_tx: Sender<Result<()>> },
+    FlushAndSync {
+        reply_tx: Sender<Result<()>>,
+    },
+    /// Drop every packet whose [`DemuxedPacket::seek_epoch`] is lower than
+    /// this: those were read before the seek that started this generation
+    /// and would otherwise decode into stale frames after the flush.
+    SetSeekEpoch {
+        epoch: u64,
+    },
     Shutdown,
 }
 
@@ -261,7 +276,9 @@ impl VideoDecoderWorker for NoopVideoDecoder {
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::SetSource { .. })
+                | Ok(DecoderControl::Flush)
+                | Ok(DecoderControl::SetSeekEpoch { .. }) => continue,
                 Ok(DecoderControl::FlushAndSync { reply_tx }) => {
                     let _ = reply_tx.send(Ok(()));
                     continue;
@@ -298,7 +315,9 @@ impl AudioDecoderWorker for NoopAudioDecoder {
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => continue,
+                Ok(DecoderControl::SetSource { .. })
+                | Ok(DecoderControl::Flush)
+                | Ok(DecoderControl::SetSeekEpoch { .. }) => continue,
                 Ok(DecoderControl::FlushAndSync { reply_tx }) => {
                     let _ = reply_tx.send(Ok(()));
                     continue;

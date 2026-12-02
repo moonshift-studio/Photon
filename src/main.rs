@@ -110,7 +110,7 @@ fn run_cli(binary_name: &str, source_uri: String) -> anyhow::Result<()> {
             runtime.stop()
         } else if let Some(rest) = command.strip_prefix("seek ") {
             match rest.trim().parse::<i64>() {
-                Ok(millis) => runtime.seek(MediaTime::from_millis(millis)),
+                Ok(millis) => runtime.seek(MediaTime::from_millis(millis), true),
                 Err(_) => {
                     eprintln!("seek expects an integer millisecond value");
                     continue;
@@ -249,8 +249,7 @@ fn run_doctor(binary_name: &str) {
         } else {
             checks.push(DoctorCheck::fail(
                 "vulkan loader",
-                "could not load vulkan-1.dll (install a Vulkan runtime or GPU driver)"
-                    .to_string(),
+                "could not load vulkan-1.dll (install a Vulkan runtime or GPU driver)".to_string(),
             ));
         }
         ok
