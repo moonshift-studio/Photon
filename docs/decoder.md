@@ -105,9 +105,10 @@ backend error.
 | `ARIB_STD_B67` (HLG) | `ColorTransfer::Hlg` |
 | otherwise | `ColorTransfer::Sdr` |
 
-HDR transfers are **detected and surfaced**; the built-in converter tone-maps
-them to SDR by default (BT.2390 EETF — see [renderer.md](renderer.md)). Opt
-out with `ToneMappingMode::Clip` if you want to apply your own mapping.
+HDR transfers are **detected and surfaced**; the GPU shader (windowed) and the
+offscreen converter tone-map them to SDR by default (BT.2390 EETF — see
+[renderer.md](renderer.md)). Opt out with `ToneMappingMode::Clip` if you want
+to apply your own mapping.
 
 ### PTS and aspect ratio
 

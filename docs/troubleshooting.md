@@ -143,9 +143,10 @@ installed `ffmpeg:x64-windows` triplet. See
 
 ### High CPU usage
 
-- Conversion is CPU-side (YUV→RGBA) and single-frame copies are made at every
-  stage.
-- Use `ScalingMode::Nearest` for the cheapest conversion.
+- The windowed presenter converts on the GPU, but decode is still software-side;
+  high CPU often means decode/demux is the bottleneck.
+- The offscreen `RgbaConverter` path is CPU-side; use `ScalingMode::Nearest`
+  there for the cheapest conversion.
 - Use `--release`.
 - Avoid a slow presenter; with `LatestFrameRenderer` only the newest frame is
   kept, so a slow UI does not accumulate frames.

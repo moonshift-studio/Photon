@@ -44,17 +44,18 @@ Use this as the template for a CLI, daemon, or test harness.
 
 ## `examples/present_bench.rs`
 
-Performance harness for the CPU RGBA conversion path: runs the full pipeline
-(audio + decode) with a custom renderer that measures per-frame conversion
-time and delivered frames per second.
+Performance harness for the offscreen CPU RGBA conversion path: runs the full
+pipeline (audio + decode) with a custom renderer that measures per-frame
+conversion time and delivered frames per second. The windowed Vulkan presenter
+no longer uses this converter - it samples YUV and tone-maps on the GPU - so
+use this harness to profile the offscreen/embedding path and decode throughput.
 
 ```powershell
 cargo run --release --features "ffmpeg audio" --example present_bench -- "video.mp4" [width] [height] [nearest]
 ```
 
-Defaults to 1280x720 bilinear, matching the windowed presenter's converter
-settings. Use it to check that the pipeline (not the conversion) is the
-bottleneck when playback looks slow.
+Defaults to 1280x720 bilinear. Use it to check that decode/demux (not the
+offscreen conversion) is the bottleneck when playback looks slow.
 
 ## `examples/offscreen_dump.rs`
 

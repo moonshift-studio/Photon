@@ -26,6 +26,55 @@ impl MediaSource {
 paths with spaces are fine) or a protocol URI supported by the linked FFmpeg
 build. See [formats.md](formats.md) for network limitations.
 
+## Adaptive sources (HLS)
+
+Opening an HLS **master** playlist exposes every quality variant as its own
+video stream. The demuxer surfaces them in `MediaInfo`:
+
+- `MediaInfo::variants` — `Vec<VariantInfo>` (stream index, `BANDWIDTH` when
+  FFmpeg surfaces it as the stream bit rate, resolution), one per video
+  stream.
+- `MediaInfo::active_variant` — index into `variants` of the currently
+  selected quality.
+
+The startup variant is the demuxer default (first video stream). Apps can
+offer a quality menu and switch at any time:
+
+```rust
+runtime.switch_variant(1)?; // index into MediaInfo::variants
+```
+
+`EngineRuntime::switch_variant` reloads the same master with the variant's
+video stream selected and seeks back to the current position, reusing the
+standard load/seek flush chain. It emits `PlaybackEvent::VariantSwitched {
+from, to }`; the follow-up `SourceInfo` carries the refreshed
+`active_variant`. Switching to the active variant is a no-op; an
+out-of-range index fails without touching the pipeline.
+
+How it works underneath:
+
+- Demuxer seeks use `AVSEEK_FLAG_BACKWARD` and hold video packets until the
+  first keyframe after a seek, so decoders always resume on a decodable
+  reference frame (HLS masters can land sibling variants mid-GOP).
+- The engine's seek-settle window ends on the first frame at or after
+  `target - 500ms`, so playback resumes immediately even when the first
+  decodable frame sits a whole GOP past the requested position (the standard
+  cost of segment-aligned seeks).
+
+Caveats:
+
+- Network protocols are disabled in the bundled FFmpeg build, so adaptive
+  sources are limited to local/file playlists until FFmpeg is rebuilt with
+  network enabled (`vcpkg install ffmpeg[core,network]:x64-windows`). The
+  `--doctor` probe reports what the linked build supports.
+- VOD playlists only; live (sliding-window) playlists have no stable
+  timeline to switch within.
+- Audio renditions (`EXT-X-MEDIA` groups) are not modeled: each variant's
+  muxed audio is used as-is, and video-only variants yield video-only
+  playback.
+- Switching snaps to keyframes, so the effective resume position can differ
+  from the requested one by up to one GOP.
+
 ### `StreamSelection`
 
 ```rust

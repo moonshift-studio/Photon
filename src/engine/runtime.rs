@@ -335,6 +335,10 @@ pub struct EngineRuntime {
     event_tx: Sender<PlaybackEvent>,
     event_rx: Receiver<PlaybackEvent>,
     media_info: Arc<Mutex<Option<MediaInfo>>>,
+    /// The most recent `load` argument, kept so quality-variant switches can
+    /// reuse it (explicit audio/subtitle selections survive a switch; only the
+    /// video stream index is rewritten).
+    loaded_source: Mutex<Option<MediaSource>>,
     ended: Arc<AtomicBool>,
     /// Monotonic seek generation, stamped onto packets by the demuxer so
     /// decoders can drop stale in-flight packets from before a seek.
@@ -553,6 +557,7 @@ impl EngineRuntime {
             event_tx: events_tx,
             event_rx: events_rx,
             media_info,
+            loaded_source: Mutex::new(None),
             ended,
             seek_epoch: AtomicU64::new(0),
             source_throughput,
@@ -668,6 +673,9 @@ impl EngineRuntime {
     pub fn load(&self, source: MediaSource) -> Result<()> {
         let source_uri: Arc<str> = Arc::from(source.uri.as_str());
         self.ended.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.loaded_source.lock() {
+            *slot = Some(source.clone());
+        }
 
         self.dispatch_engine_command(EngineCommand::Load {
             source: source.clone(),
@@ -771,11 +779,80 @@ impl EngineRuntime {
         Ok(())
     }
 
+    /// Switches the quality variant of a loaded adaptive source (HLS master
+    /// playlist). The variant list comes from the last probed
+    /// [`MediaInfo::variants`]; switching reloads the same master with the
+    /// variant's video stream selected and seeks back to the current position,
+    /// reusing the standard load/seek flush chain, so decoders rebuild their
+    /// contexts and no stale frames survive.
+    ///
+    /// Switching to the already-active variant is a no-op. Emits
+    /// [`PlaybackEvent::VariantSwitched`]; the follow-up
+    /// [`PlaybackEvent::SourceInfo`] carries the refreshed
+    /// [`MediaInfo::active_variant`].
+    pub fn switch_variant(&self, index: usize) -> Result<()> {
+        let Some(info) = self.media_info() else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: "cannot switch variants: no source is loaded".to_string(),
+            });
+        };
+        let Some(variant) = info.variants.get(index) else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: format!(
+                    "cannot switch variants: index {index} is out of range ({} variants)",
+                    info.variants.len()
+                ),
+            });
+        };
+        if info.active_variant == Some(index) {
+            return Ok(());
+        }
+
+        let mut source = self
+            .loaded_source
+            .lock()
+            .map(|slot| {
+                slot.clone().unwrap_or_else(|| MediaSource::new(info.source_uri.clone()))
+            })
+            .unwrap_or_else(|_| MediaSource::new(info.source_uri.clone()));
+        source.uri = info.source_uri.clone();
+        source.stream_selection.video = Some(variant.stream_index);
+
+        let was_playing = self.playback_state() == PlaybackState::Playing;
+        let position = self.position();
+
+        // `load` parks the state machine in `Loading`, from which `Seek` is
+        // rejected; `play` first moves it to `Playing` so the seek below is
+        // valid regardless of whether playback was active. The seek's epoch
+        // filtering drops the brief burst of start-of-stream packets.
+        self.load(source)?;
+        self.play()?;
+        self.send_event(PlaybackEvent::VariantSwitched {
+            from: info.active_variant,
+            to: index,
+        });
+        self.seek(position, was_playing)?;
+        Ok(())
+    }
+
     /// Flushes the downstream pipeline for an armed seek and restores the
     /// play/pause state. The demuxer is holding packets for the duration.
     fn run_seek_flushes(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
         self.flush_demux_dispatch()?;
         self.flush_video_decoder()?;
+        // Drain the decoded-video channel now that the decoder contexts are
+        // flushed: frames decoded from pre-seek packets that were already
+        // queued ahead of the flush would otherwise reach the engine after
+        // the seek, pass the settle filter (they sit at or past the target),
+        // and park pacing for the whole clock gap they span — freezing the
+        // picture on every backward scrub (and starving audio through demux
+        // backpressure) until a forward seek recovers. Nothing new can arrive
+        // while this drain runs: the demuxer is holding packets and the
+        // engine is parked in `Seeking`, which is why `load`'s drain cannot
+        // be reused verbatim — it relies on the same idle-pipeline argument.
+        self.drain_decoded_video();
         self.flush_audio_decoder()?;
         self.flush_subtitle_decoder()?;
         self.flush_audio_sink()?;

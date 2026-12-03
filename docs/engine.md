@@ -95,6 +95,7 @@ All methods are thread-safe and return immediately (commands are queued).
 | `play()` | → `Playing` | Starts demux + resumes clock |
 | `pause()` | → `Paused` | Pauses clock and flushes audible tail |
 | `seek(MediaTime)` | → `Seeking` | Backward keyframe seek; flushes all stages; emits `Seeked` |
+| `switch_variant(usize)` | → `Loading`/`Seeking` | Adaptive quality switch (HLS): reloads the master with the variant's video stream and seeks back to the position; emits `VariantSwitched` |
 | `stop()` | → `Idle` | Rewinds to zero and flushes |
 | `shutdown()` | — | Idempotent; joins all workers. Also runs on `Drop` |
 

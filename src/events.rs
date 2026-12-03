@@ -63,6 +63,13 @@ pub struct MediaInfo {
     /// Every selectable video/audio/subtitle stream in the source, in
     /// stream-index order.
     pub streams: Vec<StreamInfo>,
+    /// Selectable quality variants of an adaptive source (HLS master
+    /// playlist), ordered by ascending stream index. Empty for plain
+    /// (non-adaptive) sources.
+    pub variants: Vec<VariantInfo>,
+    /// Index into [`Self::variants`] of the currently playing quality, when
+    /// the source is adaptive.
+    pub active_variant: Option<usize>,
 }
 
 impl MediaInfo {
@@ -117,6 +124,23 @@ pub struct AudioStreamInfo {
     pub channels: u16,
 }
 
+/// One selectable quality variant of an adaptive source (HLS master).
+///
+/// Exposed so consumers can offer a quality menu; switch with
+/// [`crate::engine::EngineRuntime::switch_variant`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantInfo {
+    /// Container stream index of this variant's video stream. Pass it back
+    /// through `switch_variant`'s index-into-`variants` form, or select it
+    /// directly via [`crate::demuxer::MediaSource::with_stream_selection`].
+    pub stream_index: usize,
+    /// Peak bandwidth advertised by the playlist, in bits per second, when
+    /// present (`BANDWIDTH` for HLS).
+    pub bandwidth_bps: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Asynchronous notifications emitted by the playback runtime.
 ///
 /// Subscribe with [`crate::engine::EngineRuntime::subscribe`]. The channel is
@@ -131,6 +155,13 @@ pub enum PlaybackEvent {
     },
     /// Metadata became available after a successful load.
     SourceInfo(MediaInfo),
+    /// An adaptive-source quality variant switch was requested. `from`/`to`
+    /// are indices into [`MediaInfo::variants`]; `to` matches the index
+    /// passed to [`crate::engine::EngineRuntime::switch_variant`].
+    VariantSwitched {
+        from: Option<usize>,
+        to: usize,
+    },
     /// The demuxer reached the end of the current source.
     Ended,
     /// A seek request finished applying (demux, decode, and output flushed).

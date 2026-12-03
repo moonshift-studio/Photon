@@ -76,9 +76,10 @@ Even when FFmpeg can decode a format, the engine imposes some rules:
 
 - `Hdr10` (PQ) and `Hlg` transfer characteristics are detected and exposed on
   frames.
-- The built-in converter tone-maps both to SDR (BT.2390 EETF, BT.2020 →
-  BT.709, sRGB encode). Mastering metadata (MaxCLL/MaxFALL) is not parsed; a
-  1000 cd/m² source peak is assumed. Opt out with `ToneMappingMode::Clip`.
+- The windowed GPU shader and the offscreen converter both tone-map to SDR
+  (BT.2390 EETF, BT.2020 → BT.709, sRGB encode). Mastering metadata
+  (MaxCLL/MaxFALL) is not parsed; a 1000 cd/m² source peak is assumed. Opt out
+  with `ToneMappingMode::Clip`.
 
 ## Network and protocols
 
@@ -93,6 +94,10 @@ Consequences:
 - `pipe:`, `concat:`, `fd:`, `data:`, and similar work.
 - `http://`, `https://`, `rtsp://`, `rtmp://`, `udp://`, HLS over HTTP, etc. do
   **not** work with this build, despite the API accepting a "URI" string.
+- The HLS demuxer itself **is** compiled in, so adaptive streaming over local
+  playlists works: an HLS master playlist on disk exposes every quality
+  variant (`MediaInfo::variants`) and can be switched with
+  `EngineRuntime::switch_variant` (see [demuxer.md](demuxer.md)).
 - To enable network sources, rebuild FFmpeg with network support
   (`--enable-network` and the relevant protocols) and rebuild the crate.
 

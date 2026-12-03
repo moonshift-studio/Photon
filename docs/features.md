@@ -9,7 +9,7 @@ without native dependencies. All features are **off by default**.
 | --- | --- | --- |
 | `ffmpeg` | FFmpeg demux/decode backends, stream parameters, subtitle decoding | `ffmpeg-next` |
 | `audio` | CPAL audio output and audio clock bridge | `cpal`, `ringbuf` |
-| `vulkan` | Vulkan windowed presenter and renderer scaffolding | `ash`, `gpu-allocator`, `winit`, `raw-window-handle` |
+| `vulkan` | Vulkan windowed GPU presenter (WGSL shader) and renderer scaffolding | `ash`, `gpu-allocator`, `winit`, `raw-window-handle` |
 | `full-stack` | Shorthand for `ffmpeg + audio + vulkan` | all of the above |
 
 Defined in `Cargo.toml`:
@@ -46,8 +46,10 @@ Without `audio`, the engine can still decode video; use a custom
 
 ### `vulkan`
 
-- `src/renderer/vulkan_backend.rs` → renderer scaffolding types
-- `src/renderer/vulkan_present.rs` → `VulkanPresentRenderer`
+- `src/renderer/vulkan_present.rs` → `VulkanPresentRenderer` (GPU YUV sampling)
+- `src/renderer/shaders/present.wgsl` → conversion/tone-mapping shader, built to
+  SPIR-V by `build.rs`
+- `src/renderer/vulkan_backend.rs` → separate renderer scaffolding types
 - `src/player.rs` windowed loop (also requires `ffmpeg` and `audio`)
 
 The offscreen `RgbaConverter` and `LatestFrameRenderer` are **feature

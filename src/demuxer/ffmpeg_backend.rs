@@ -7,7 +7,7 @@ use crate::{
     codec_parameters::{ParametersSlot, StreamKey, StreamParameters},
     core::{Base, MediaTime, StreamKind},
     error::{EngineError, Result},
-    events::{AudioStreamInfo, EventSink, MediaInfo, PlaybackEvent, StreamInfo, VideoStreamInfo},
+    events::{AudioStreamInfo, EventSink, MediaInfo, PlaybackEvent, StreamInfo, VariantInfo, VideoStreamInfo},
 };
 
 use super::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, StreamSelection};
@@ -136,6 +136,10 @@ impl DemuxerWorker for FfmpegDemuxer {
             let packet = match active.next_packet(self.config.max_packet_size_bytes, seek_epoch) {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
+                    // A pending seek target can never be satisfied at EOF;
+                    // leaving it armed would defeat the park below (the
+                    // demuxer would spin None -> Ended forever).
+                    seek_target = None;
                     playing = false;
                     event_sink.send(PlaybackEvent::Ended);
                     continue;
@@ -306,6 +310,11 @@ struct ActiveInput {
     /// the container start would target a position no video frame ever
     /// reaches — freezing the settle filter and paused scrubbing.
     video_start: Option<MediaTime>,
+    /// Video streams still waiting for their first keyframe after a seek.
+    /// Adaptive sources (HLS masters) may land some variants mid-GOP, and
+    /// feeding those P-frames to a decoder without their reference chain
+    /// wastes decode work and delays output until the next keyframe anyway.
+    awaiting_keyframe: Vec<usize>,
 }
 
 /// Upper bounds for the video-start scan so a pathological source (audio
@@ -359,6 +368,7 @@ impl ActiveInput {
             selected,
             selection,
             video_start,
+            awaiting_keyframe: Vec::new(),
         })
     }
 
@@ -407,6 +417,12 @@ impl ActiveInput {
     /// open+probe round-trip to every scrub and stall arrow-key bursts). Only
     /// a failed seek falls back to a reopen, which restores the known-good
     /// start-of-file read position.
+    ///
+    /// The seek uses `AVSEEK_FLAG_BACKWARD`: without it the demuxer may land
+    /// past the target's keyframe, and decoders then emit nothing until the
+    /// next keyframe (observed on HLS/MPEG-TS, where a mid-GOP land point
+    /// silenced output for the rest of the GOP and the engine's settle filter
+    /// dropped everything).
     fn seek_backward(&mut self, target: MediaTime) -> Result<()> {
         // Clamp into the source timeline: seeking before start_time fails on
         // some containers and used to leave the engine settling against a
@@ -415,11 +431,12 @@ impl ActiveInput {
             Some(floor) if floor > target.as_micros() => MediaTime::from_micros(floor),
             _ => target,
         };
-        if self
-            .input
-            .seek(effective.as_micros(), i64::MIN..effective.as_micros())
-            .is_ok()
-        {
+        if seek_input_backward(&mut self.input, effective.as_micros()).is_ok() {
+            // Adaptive sources may land some variant streams mid-GOP (the
+            // requested variant is seeked precisely; sibling variants are
+            // not). Decoding must resume from a keyframe, so hold video
+            // packets until each stream delivers one.
+            self.awaiting_keyframe = self.selected.video.map(|index| vec![index]).unwrap_or_default();
             return Ok(());
         }
 
@@ -449,6 +466,22 @@ impl ActiveInput {
 
             if !self.selected.includes(stream_kind, stream.index()) {
                 continue;
+            }
+
+            // After a seek, hold video packets until the stream's first
+            // keyframe: packets preceding it cannot be decoded without their
+            // reference chain (adaptive masters may land sibling variants
+            // mid-GOP; see [`ActiveInput::awaiting_keyframe`]).
+            if stream_kind == StreamKind::Video
+                && self
+                    .awaiting_keyframe
+                    .contains(&stream.index())
+            {
+                if packet.is_key() {
+                    self.awaiting_keyframe.retain(|index| *index != stream.index());
+                } else {
+                    continue;
+                }
             }
 
             let payload = packet
@@ -509,8 +542,12 @@ fn apply_control(
 
             match ActiveInput::open(source) {
                 Ok(active) => {
-                    let info =
-                        probe_media_info(&active.input, &active.source_uri, active.video_start);
+                    let info = probe_media_info(
+                        &active.input,
+                        &active.source_uri,
+                        active.video_start,
+                        &active.selected,
+                    );
                     if let Some(slot) = parameters_slot {
                         publish_stream_parameters(slot, &active.input, &active.source_uri);
                     }
@@ -594,10 +631,15 @@ fn publish_stream_parameters(
 /// Extracts stream metadata directly from the open input, avoiding a decode
 /// round-trip. Field access goes through `AVCodecParameters` because
 /// `ffmpeg-next` does not expose dimensions/sample rates on `Parameters`.
+///
+/// The primary video/audio entries reflect the *selected* streams (which
+/// matters for adaptive sources: an HLS master exposes every quality variant
+/// as its own video stream, and only one is selected at a time).
 fn probe_media_info(
     input: &ffmpeg::format::context::Input,
     source_uri: &str,
     video_start: Option<MediaTime>,
+    selected: &SelectedStreams,
 ) -> MediaInfo {
     let raw_duration = input.duration();
     let duration_micros = if raw_duration > 0 {
@@ -606,9 +648,14 @@ fn probe_media_info(
         None
     };
 
+    // Adaptive sources (HLS masters) expose one video stream per quality
+    // variant. Each becomes a switchable variant entry.
+    let is_hls = input.format().name().contains("hls");
+
     let mut video: Option<VideoStreamInfo> = None;
     let mut audio: Option<AudioStreamInfo> = None;
     let mut streams: Vec<StreamInfo> = Vec::new();
+    let mut variants: Vec<VariantInfo> = Vec::new();
 
     for stream in input.streams() {
         let parameters = stream.parameters();
@@ -631,24 +678,45 @@ fn probe_media_info(
             title,
         });
 
-        match medium {
-            ffmpeg::media::Type::Video if video.is_none() => {
-                let (width, height) = unsafe {
-                    let raw = parameters.as_ptr();
-                    ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
-                };
-                let frame_rate = rational_to_fps(stream.avg_frame_rate())
-                    .or_else(|| rational_to_fps(stream.rate()));
+        let (width, height) = unsafe {
+            let raw = parameters.as_ptr();
+            ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
+        };
 
-                video = Some(VideoStreamInfo {
-                    stream_index,
-                    codec: Some(codec_name.to_string()),
-                    width,
-                    height,
-                    frame_rate,
-                });
+        match medium {
+            ffmpeg::media::Type::Video => {
+                if is_hls {
+                    let bandwidth = unsafe {
+                        let raw = parameters.as_ptr();
+                        let bit_rate = (*raw).bit_rate;
+                        u64::try_from(bit_rate).ok().filter(|value| *value > 0)
+                    };
+                    variants.push(VariantInfo {
+                        stream_index,
+                        bandwidth_bps: bandwidth,
+                        width,
+                        height,
+                    });
+                }
+
+                if selected.video == Some(stream_index) && video.is_none() {
+                    let frame_rate = rational_to_fps(stream.avg_frame_rate())
+                        .or_else(|| rational_to_fps(stream.rate()));
+
+                    video = Some(VideoStreamInfo {
+                        stream_index,
+                        codec: Some(codec_name.to_string()),
+                        width,
+                        height,
+                        frame_rate,
+                    });
+                }
             }
-            ffmpeg::media::Type::Audio if audio.is_none() => {
+            ffmpeg::media::Type::Audio => {
+                if selected.audio != Some(stream_index) || audio.is_some() {
+                    continue;
+                }
+
                 let (sample_rate, channels) = unsafe {
                     let raw = parameters.as_ptr();
                     (
@@ -671,6 +739,14 @@ fn probe_media_info(
 
     streams.sort_by_key(|stream| stream.stream_index);
 
+    let active_variant = if variants.is_empty() {
+        None
+    } else {
+        selected
+            .video
+            .and_then(|index| variants.iter().position(|variant| variant.stream_index == index))
+    };
+
     MediaInfo {
         source_uri: source_uri.to_string(),
         duration_micros,
@@ -679,6 +755,8 @@ fn probe_media_info(
         video,
         audio,
         streams,
+        variants,
+        active_variant,
     }
 }
 
@@ -722,9 +800,33 @@ fn scan_video_start(
 
 /// Rewinds to the first decodable sample after the video-start scan.
 fn rewind_to_start(input: &mut ffmpeg::format::context::Input) -> Result<()> {
-    input
-        .seek(0, i64::MIN..i64::MAX)
-        .map_err(|err| backend_error(format!("failed to rewind after video-start scan: {err}")))
+    seek_input_backward(input, 0)
+}
+
+/// Backward keyframe seek over the raw `avformat_seek_file` API.
+///
+/// `ffmpeg-next`'s `Input::seek` hardcodes seek flags to 0, which lets the
+/// demuxer land *after* the target's keyframe; see [`ActiveInput::seek_backward`].
+fn seek_input_backward(
+    input: &mut ffmpeg::format::context::Input,
+    micros: i64,
+) -> Result<()> {
+    let result = unsafe {
+        ffmpeg::ffi::avformat_seek_file(
+            input.as_mut_ptr(),
+            -1,
+            i64::MIN,
+            micros,
+            micros,
+            ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
+        )
+    };
+    if result < 0 {
+        return Err(backend_error(format!(
+            "avformat_seek_file to {micros}us failed with {result}"
+        )));
+    }
+    Ok(())
 }
 
 fn rational_to_fps(rate: ffmpeg::Rational) -> Option<f64> {

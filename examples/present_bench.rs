@@ -1,4 +1,5 @@
-//! TEMPORARY benchmark: measures CPU RGBA conversion cost per frame.
+//! Offscreen benchmark: measures CPU RGBA conversion cost per frame (the
+//! windowed Vulkan presenter converts on the GPU and does not use this path).
 
 #[cfg(all(feature = "ffmpeg", feature = "audio"))]
 fn main() -> anyhow::Result<()> {

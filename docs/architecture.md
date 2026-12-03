@@ -104,12 +104,13 @@ See [clock.md](clock.md).
 
 | Path | Feature | Notes |
 | --- | --- | --- |
-| `VulkanPresentRenderer` | `vulkan` | CPU YUV→RGBA, uploaded to a Win32 Vulkan swapchain |
+| `VulkanPresentRenderer` | `vulkan` | GPU YUV sampling shader, rendered to a Win32 Vulkan swapchain |
 | `LatestFrameRenderer` + `LatestFrameSlot` | none | Hands the newest `RenderFrame` to your own presenter |
 | `RgbaConverter` | none | Converts to RGBA for wgpu/egui/SDL textures |
 | `NullRenderer` | none | Discards frames (headless tests) |
 
-`VulkanRenderer` in `src/renderer/vulkan_backend.rs` is a retained scaffold for a
-future GPU-side YUV path; the current presenter does not use it.
+`VulkanRenderer` in `src/renderer/vulkan_backend.rs` is a retained scaffold for
+consumers building their own GPU YUV pipeline; the windowed presenter has its
+own shader-based GPU path and does not use it.
 
 See [renderer.md](renderer.md).

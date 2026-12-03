@@ -40,6 +40,7 @@ blocks a worker.
 | `SourceInfo` | `MediaInfo` | After a successful load/probe |
 | `Ended` | — | Demuxer reaches EOF |
 | `Seeked` | `target: MediaTime` | Seek pipeline flushed and applied |
+| `VariantSwitched` | `from: Option<usize>`, `to: usize` | An adaptive (HLS) quality switch was requested; indices into `MediaInfo::variants` |
 | `LoadFailed` | `source`, `message` | Source could not be opened or seek failed |
 | `WorkerError` | `worker`, `message` | A pipeline worker failed mid-playback |
 | `SubtitleCue` | `SubtitleCue` | A text subtitle cue became displayable |

@@ -22,6 +22,11 @@ Coverage includes:
 - Codec parameter slot (`src/codec_parameters.rs`)
 - Color/pixel mapping (`src/decoder/ffmpeg_backend.rs`)
 - Renderer proxy and RGBA conversion (`src/renderer/`)
+- GPU present pipeline (`src/renderer/vulkan_present.rs`): the `gpu_yuv_sampling_renders_upright`
+  test creates a real Vulkan device, uploads a synthetic YUV420p frame, renders
+  it offscreen through the same WGSL/SPIR-V pipeline, reads it back, and checks
+  orientation and color. It prints a skip notice and passes when no Vulkan
+  device is available (e.g. CI/headless), so it never blocks the suite.
 
 ## Integration tests
 
@@ -49,6 +54,16 @@ What they cover:
 
 The SRT and WAV tests synthesize fixtures in the temp directory, so only the
 media-file tests need the env var.
+
+`tests/adaptive_streaming.rs` (feature `ffmpeg`) fully synthesizes its own
+two-variant HLS tree (MPEG-2/MPEG-TS segments encoded with the linked FFmpeg
+build, master playlist with `BANDWIDTH`/`RESOLUTION`) and needs no network and
+no external media:
+
+| Test | Verifies |
+| --- | --- |
+| `hls_master_exposes_variants_and_switches_quality` | Master opens with `variants` + `active_variant`; no-op switch; out-of-range rejection; `VariantSwitched`; decode switches resolution; position survives the switch |
+| `switch_variant_requires_a_loaded_adaptive_source` | Switching without a loaded source fails cleanly |
 
 ## CI
 

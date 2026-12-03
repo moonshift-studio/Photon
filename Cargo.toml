@@ -31,3 +31,6 @@ winit = { version = "0.30", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 cpal = { version = "0.15", optional = true }
 ringbuf = { version = "0.4", optional = true }
+
+[build-dependencies]
+naga = { version = "22", default-features = false, features = ["wgsl-in", "spv-out"] }

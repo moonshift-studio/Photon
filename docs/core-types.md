@@ -89,12 +89,12 @@ pub enum ColorTransfer {
 
 Notes:
 
-- `ColorSpace` selects the YUV→RGB matrix in the converter.
+- `ColorSpace` selects the YUV→RGB matrix in the GPU shader or offscreen converter.
 - `ColorRange` distinguishes limited vs full luma range. Legacy `yuvj*` pixel
   formats imply full range.
-- `ColorTransfer` flags HDR10/HLG sources; the built-in converter tone-maps
-  them to SDR (BT.2390) by default. See [renderer.md](renderer.md) for
-  `ToneMappingMode`.
+- `ColorTransfer` flags HDR10/HLG sources; the GPU shader (windowed) and the
+  offscreen converter tone-map them to SDR (BT.2390) by default. See
+  [renderer.md](renderer.md) for `ToneMappingMode`.
 
 ## Mapping summary
 

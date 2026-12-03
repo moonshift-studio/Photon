@@ -53,6 +53,9 @@ fn main() -> anyhow::Result<()> {
             Ok(PlaybackEvent::Seeked { target }) => {
                 println!("[event] Seeked to {}ms", target.as_micros() / 1000);
             }
+            Ok(PlaybackEvent::VariantSwitched { from, to }) => {
+                println!("[event] VariantSwitched {from:?} -> {to}");
+            }
             Ok(PlaybackEvent::LoadFailed { source, message }) => {
                 println!("[event] LoadFailed '{source}': {message}");
             }

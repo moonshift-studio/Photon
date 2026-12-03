@@ -1036,9 +1036,9 @@ fn hdr_yuv_to_sdr_rgb(
     //    (gamma 1.2 at the 1000 cd/m2 reference display) is applied first.
     let (red_nits, green_nits, blue_nits) = match color_transfer {
         ColorTransfer::Hdr10 => (
-            pq_eotf(red_signal) * 10_000.0,
-            pq_eotf(green_signal) * 10_000.0,
-            pq_eotf(blue_signal) * 10_000.0,
+            pq_eotf(red_signal),
+            pq_eotf(green_signal),
+            pq_eotf(blue_signal),
         ),
         ColorTransfer::Hlg => {
             let rs = hlg_inverse_oetf(red_signal);
@@ -1524,6 +1524,24 @@ mod tests {
             ColorSpace::Bt2020,
         );
         assert_eq!(r, 255);
+    }
+
+    #[test]
+    fn hdr10_mid_gray_does_not_clip() {
+        // PQ signal for ~100 cd/m² (limited-range Y=128) must land below
+        // white; the EOTF already returns nits, so applying a second
+        // 10_000 scale would saturate every HDR10 frame.
+        let (r, g, b) = hdr_yuv_to_sdr_rgb(
+            128,
+            128,
+            128,
+            ColorRange::Limited,
+            ColorTransfer::Hdr10,
+            ColorSpace::Bt2020,
+        );
+        assert!((150..=250).contains(&r), "HDR10 mid-gray landed at {r}");
+        assert_eq!(r, g);
+        assert_eq!(g, b);
     }
 
     #[test]

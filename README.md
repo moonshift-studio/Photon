@@ -60,7 +60,7 @@ Native requirements: FFmpeg libraries (headers/libs + `.pc` files) and `libclang
 Remaining planned work, in rough priority order:
 
 - **Hardware-accelerated decode** (NVDEC/D3D11VA): currently blocked — `ffmpeg-next` 9.x does not expose hwaccel contexts (`hw_device_ctx`, `get_format`); implementing it requires raw FFI against `AVCodecContext`.
-- **HDR mastering metadata**: surface MaxCLL/MaxFALL instead of the fixed 1000-nit source assumption, and move tone mapping to the planned GPU YUV sampling path.
+- **HDR mastering metadata**: surface MaxCLL/MaxFALL instead of the fixed 1000-nit source assumption (windowed tone mapping already runs on the GPU).
 - **Runtime track switching**: apply `StreamSelection` mid-playback with a pipeline flush, instead of at load time.
 
 ## Docs note
@@ -78,21 +78,22 @@ cargo doc --features full-stack --open
 - FFmpeg demux/decode with probed media metadata (duration, resolution, fps, codec, streams) and fast backward keyframe seeking
 - **Single-open architecture**: the demuxer publishes per-stream codec parameters + time bases to a shared slot; decoders build contexts from it instead of reopening the source — one open per load, network-friendly
 - Worker panic isolation: panicking workers surface as live `WorkerError` events and are recorded at shutdown
-- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR10/HLG frames are tone-mapped to SDR in the converter (BT.2390 EETF, BT.2020→BT.709, sRGB)
+- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR10/HLG frames are tone-mapped to SDR in the GPU shader (windowed) or CPU converter (offscreen) with the BT.2390 EETF, BT.2020→BT.709 and sRGB
 - **Track selection**: one stream per kind, chosen per load via `StreamSelection` (container index, with first-of-kind fallback); `MediaInfo::streams` lists every selectable stream with language/title tags
+- **Adaptive streaming**: HLS master playlists expose every quality variant (`MediaInfo::variants`) and switch at runtime with `EngineRuntime::switch_variant` (position-preserving, `VariantSwitched` event); local/file playlists work out of the box — HTTP(S) needs an FFmpeg build with network enabled
 - **Source progress**: demuxed byte counter and rolling bytes/second estimate exposed through `source_bytes_read()` / `pipeline_stats()` for buffering UIs
 - Audio: CPAL output resampled to the device rate/channels, device enumeration + selection by name, volume/mute control, pause/seek flushing
 - Subtitles: text/ASS cues decoded and delivered as `SubtitleCue` events (bitmap cues are skipped)
 - Video colors: BT.601/BT.709/BT.2020 matrices with limited/full luma range, pixel-aspect-ratio-aware letterboxing
 - **Offscreen output**: feature-independent `RgbaConverter` renders frames into RGBA buffers (bilinear/nearest, letterboxed) for embedding into wgpu/egui/SDL — no Vulkan required
-- Windowed winit playback loop with a real Vulkan swapchain present path (shares the converter, ~60 fps at 1080p60)
-- Vulkan upload planning/scaffold retained for a future GPU-side YUV path
+- Windowed winit playback loop with a GPU Vulkan present path: a WGSL shader samples YUV420p/NV12 planes and does the color matrix, scaling/letterbox, HDR tone mapping and sRGB encode on the GPU (no CPU RGBA conversion)
+- `VulkanRenderer` upload-planning scaffold retained for consumers building their own GPU YUV pipeline (the presenter does not use it)
 
 ## Feature flags
 
 - `ffmpeg`: FFmpeg demux/decode backends
 - `audio`: CPAL + ringbuf audio output path
-- `vulkan`: Vulkan windowed present path + renderer scaffolding
+- `vulkan`: Vulkan windowed GPU present path (WGSL shader) + renderer scaffolding
 - `full-stack`: `ffmpeg + audio + vulkan`
 
 ## Quick checks
@@ -148,9 +149,10 @@ Controls:
 - `Q` or `Esc`: quit
 
 Performance notes:
-- The present path converts YUV420p/NV12 to RGBA on the CPU using row-parallel threads (scales across cores), cached scaling tables, and direct plane indexing; 1080p60 sustains the ~60 fps vsync cap in `--release`, and debug builds are also real-time.
+- The present path is GPU-side: decoded Y/U/V (or Y/UV for NV12) planes are uploaded and a WGSL fragment shader does YUV→RGB, scaling, letterboxing, HDR tone mapping and sRGB encode. There is no CPU RGBA conversion or full-frame readback in the windowed path.
+- The shader is compiled from `src/renderer/shaders/present.wgsl` to SPIR-V at build time (`build.rs` + `naga`), so no runtime shader compiler is needed.
+- Decode remains software-side (FFmpeg), so playback cost can still be decode-bound, especially at 4K.
 - Audio clock pacing uses the CPAL sink; set `MEDIA_PLAYBACK_NULL_AUDIO=1` to force silent playback on the wall clock (useful for diagnosing audio device issues).
-- Longer term, the GPU-side YUV path (shaders + sampler conversion) will remove the CPU conversion entirely.
 
 ## Terminal CLI
 

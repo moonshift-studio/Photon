@@ -139,8 +139,7 @@ fn run_cli(binary_name: &str, source_uri: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_doctor(binary_name: &str) {
-    println!("Media Playback Engine doctor");
+fn run_doctor(binary_name: &str) {    println!("Media Playback Engine doctor");
     println!("Inspecting FFmpeg build prerequisites...\n");
 
     let mut checks = Vec::new();
@@ -255,6 +254,11 @@ fn run_doctor(binary_name: &str) {
         ok
     };
 
+    #[cfg(feature = "ffmpeg")]
+    if ffmpeg_next::init().is_ok() {
+        checks.push(ffmpeg_capability_check());
+    }
+
     for check in &checks {
         let status = if check.ok { "OK" } else { "MISSING" };
         println!("[{status}] {}: {}", check.name, check.detail);
@@ -292,6 +296,49 @@ fn run_doctor(binary_name: &str) {
     println!("4) Reopen terminal and rerun the cargo check command above");
 
     print_usage(binary_name);
+}
+
+/// Probes the linked FFmpeg build for adaptive-streaming capabilities: the
+/// HLS demuxer (variant playlists) and network protocol support (HTTP(S)
+/// transport). Informational — a build without network still plays local
+/// HLS trees.
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_capability_check() -> DoctorCheck {
+    use std::ffi::CStr;
+
+    let network_enabled = unsafe {
+        let config = ffmpeg_next::ffi::avformat_configuration();
+        !config.is_null()
+            && CStr::from_ptr(config)
+                .to_string_lossy()
+                .contains("--enable-network")
+    };
+    let hls_demuxer = unsafe {
+        !ffmpeg_next::ffi::av_find_input_format(c"hls".as_ptr().cast()).is_null()
+    };
+
+    let detail = match (hls_demuxer, network_enabled) {
+        (true, true) => {
+            "HLS demuxer available; network protocols enabled (HTTP(S) adaptive sources work)"
+                .to_string()
+        }
+        (true, false) => {
+            "HLS demuxer available; network protocols disabled, so adaptive streaming is \
+             limited to local/file playlists. Enable with \
+             vcpkg install ffmpeg[core,network]:x64-windows"
+                .to_string()
+        }
+        (false, _) => {
+            "HLS demuxer not available in this FFmpeg build; adaptive streaming is unsupported"
+                .to_string()
+        }
+    };
+
+    DoctorCheck {
+        ok: hls_demuxer,
+        name: "FFmpeg adaptive streaming",
+        detail,
+    }
 }
 
 fn print_usage(binary_name: &str) {

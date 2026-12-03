@@ -134,12 +134,16 @@ impl SeekSettle {
             || now_pts < target - (SEEK_SETTLE_TOLERANCE.as_micros() as i64)
     }
 
-    fn near_target(&self, pts: MediaTime) -> bool {
-        let delta = pts
-            .as_micros()
-            .saturating_sub(self.target.as_micros())
-            .abs();
-        delta <= duration_to_micros(SEEK_SETTLE_TOLERANCE)
+    /// Whether `pts` has reached the settle window's leading edge.
+    ///
+    /// Keyframe-snapped seeks (HLS/MPEG-TS without a seek index) can leave
+    /// the first decodable frame a whole GOP past the target. Waiting for a
+    /// frame inside ±tolerance would then drop everything until the
+    /// wall-clock window expires, so the settle ends on the first frame at
+    /// or after `target - tolerance` instead — the same point where real
+    /// players resume after a keyframe-aligned seek.
+    fn reached(&self, pts: MediaTime) -> bool {
+        pts.as_micros() >= self.target.as_micros() - duration_to_micros(SEEK_SETTLE_TOLERANCE)
     }
 }
 
@@ -301,10 +305,10 @@ impl PlaybackEngine {
             // The clock is parked at the seek target while paused, so the
             // usual early/late classification would never resolve: a frame
             // slightly ahead of a paused clock is "early" forever. Render
-            // the first frame within the settle tolerance of the target and
-            // drop the reference-chain residue on either side of it.
-            if settle.is_some_and(|active| active.near_target(pts)) {
-                    self.seek_settle = None;
+            // the first frame at or past the settle window's leading edge
+            // and drop the reference-chain residue before it.
+            if settle.is_some_and(|active| active.reached(pts)) {
+                self.seek_settle = None;
                 self.channels
                     .renderer_video_tx
                     .send(frame.into())
@@ -321,11 +325,12 @@ impl PlaybackEngine {
 
         let dropped_while_settling = |pts: MediaTime, settle: Option<&SeekSettle>| {
             settle
-                .filter(|settle| !settle.near_target(pts))
+                .filter(|settle| !settle.reached(pts))
                 .map(|settle| {
-                    let lead = pts
+                    let lead = settle
+                        .target
                         .as_micros()
-                        .saturating_sub(settle.target.as_micros())
+                        .saturating_sub(pts.as_micros())
                         .max(0);
                     Duration::from_micros(lead as u64)
                 })
@@ -336,7 +341,7 @@ impl PlaybackEngine {
                 if let Some(lead) = dropped_while_settling(pts, settle.as_ref()) {
                     return Ok(EngineTick::FrameDropped { pts, late_by: lead });
                 }
-                // First frame near the target: the seek has settled.
+                // First frame at/after the target window: the seek has settled.
                 self.seek_settle = None;
                 self.channels
                     .renderer_video_tx
@@ -350,6 +355,10 @@ impl PlaybackEngine {
                 if let Some(lead) = dropped_while_settling(pts, settle.as_ref()) {
                     return Ok(EngineTick::FrameDropped { pts, late_by: lead });
                 }
+                // The frame is within the settle window: stop hiding frames
+                // (keyframe gaps can put the first decodable frame up to a
+                // GOP past the target) and pace it normally.
+                self.seek_settle = None;
                 self.pending_video = Some(frame);
                 Ok(EngineTick::Pacing { delay })
             }
