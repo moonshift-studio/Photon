@@ -78,6 +78,10 @@ impl MasterClock {
         Ok(())
     }
 
+    pub fn playback_rate(&self) -> f32 {
+        f32::from_bits(self.playback_rate_bits.load(Ordering::Acquire))
+    }
+
     pub fn update_from_audio_callback(&self, played_pts: MediaTime) {
         if self.paused.load(Ordering::Acquire) {
             self.paused_pts_us
@@ -116,6 +120,10 @@ impl MasterClock {
         self.anchor_pts_us.store(paused_pts_us, Ordering::Release);
         self.anchor_wall_ns.store(self.now_ns(), Ordering::Release);
         self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     pub fn current_pts(&self) -> MediaTime {

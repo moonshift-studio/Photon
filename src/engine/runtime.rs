@@ -1207,6 +1207,24 @@ impl EngineControl {
         self.dispatch_engine_command(EngineCommand::Load {
             source: source.clone(),
         })?;
+        // Silence the previous source's demuxer before flushing: while it
+        // kept reading, old-source packets were decoded back into the
+        // freshly flushed pipeline, and their far-ahead timestamps parked
+        // the new source's first frame behind them until a seek.
+        self.send_demux(DemuxControl::Stop)?;
+        // Packets of the previous source may still sit in the pipeline's
+        // queues, where a flush cannot reach them. Raise the epoch floor so
+        // the decoders drop them; the demuxer stamps the new source with it
+        // (the Seek only carries the epoch: it has no input after Stop, and
+        // Load below clears its hold).
+        let epoch = self.seek_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send_video_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_audio_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_subtitle_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_demux(DemuxControl::Seek {
+            target: MediaTime::ZERO,
+            epoch,
+        })?;
         self.set_demux_dispatch_source(source_uri.clone())?;
         self.send_video_decoder(DecoderControl::SetSource {
             source_uri: source_uri.clone(),
@@ -1246,8 +1264,6 @@ impl EngineControl {
     fn pause(&self) -> Result<()> {
         self.dispatch_engine_command(EngineCommand::Pause)?;
         self.send_demux(DemuxControl::Pause)?;
-        // Stop audible tail: the CPAL stream keeps draining otherwise.
-        self.flush_audio_sink()?;
         Ok(())
     }
 
@@ -1466,6 +1482,10 @@ impl EngineControl {
     /// Flushes the downstream pipeline for an armed seek and restores the
     /// play/pause state. The demuxer is holding packets for the duration.
     fn run_seek_flushes(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
+        // Freeze the clock (and with it the audio callback) for the flush
+        // chain, so the clock cannot run ahead of audio that has not been
+        // refilled yet; the Play below re-anchors it at the target.
+        self.clock.pause();
         self.flush_demux_dispatch()?;
         self.flush_video_decoder()?;
         // Drain the decoded-video channel now that the decoder contexts are

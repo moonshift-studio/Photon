@@ -215,6 +215,7 @@ pub struct AudioClockCallback {
     last_reported_pts: Option<MediaTime>,
     flush_generation: Arc<AtomicU64>,
     seen_flush_generation: u64,
+    rate_frac: f64,
 }
 
 struct ChunkCursor {
@@ -243,6 +244,7 @@ impl AudioClockCallback {
             last_reported_pts: None,
             flush_generation,
             seen_flush_generation: 0,
+            rate_frac: 0.0,
         }
     }
 
@@ -265,9 +267,26 @@ impl AudioClockCallback {
 
         output.fill(0.0);
 
+        // While paused the ring is left untouched so resuming continues from
+        // exactly the audio that was buffered, instead of dropping it.
+        if self.clock.is_paused() {
+            return Ok(AudioRenderStats {
+                requested_frames: output.len() / channels,
+                rendered_frames: 0,
+                silence_frames: output.len() / channels,
+                clock_updated_to: None,
+            });
+        }
+
         let requested_frames = output.len() / channels;
         let mut rendered_frames = 0usize;
         let mut last_pts = None;
+
+        let rate = self.clock.playback_rate();
+        if (rate - 1.0).abs() > 1e-3 {
+            return Ok(self.render_rated(output, rate as f64));
+        }
+        self.rate_frac = 0.0;
 
         while rendered_frames < requested_frames {
             if self.active_chunk.is_none() {
@@ -340,6 +359,69 @@ impl AudioClockCallback {
         })
     }
 
+    /// Variable-speed render: steps through the source at `rate` source
+    /// frames per output frame with linear interpolation (pitch follows
+    /// speed). The clock is re-anchored to the consumed source position, so
+    /// its own rate extrapolation stays consistent.
+    fn render_rated(&mut self, output: &mut [f32], rate: f64) -> AudioRenderStats {
+        let channels = self.config.channels as usize;
+        let requested_frames = output.len() / channels;
+        let mut rendered_frames = 0usize;
+        let mut last_pts = None;
+
+        while rendered_frames < requested_frames {
+            if self.active_chunk.is_none() {
+                self.active_chunk = self.consumer.try_pop().map(|chunk| ChunkCursor {
+                    chunk,
+                    frame_cursor: 0,
+                });
+            }
+            let Some(cursor) = self.active_chunk.as_mut() else {
+                break;
+            };
+            let frames = cursor.chunk.frames();
+            if cursor.frame_cursor >= frames {
+                self.active_chunk = None;
+                continue;
+            }
+
+            let a = cursor.frame_cursor;
+            let b = (a + 1).min(frames - 1);
+            let frac = self.rate_frac as f32;
+            for ch in 0..channels {
+                let x = cursor.chunk.samples[a * channels + ch];
+                let y = cursor.chunk.samples[b * channels + ch];
+                output[rendered_frames * channels + ch] = x + (y - x) * frac;
+            }
+            rendered_frames += 1;
+
+            self.rate_frac += rate;
+            let advance = self.rate_frac.floor();
+            self.rate_frac -= advance;
+            cursor.frame_cursor += advance as usize;
+            last_pts = Some(pts_after_frames(
+                cursor.chunk.pts,
+                cursor.frame_cursor.min(frames),
+                cursor.chunk.sample_rate,
+            ));
+            if cursor.frame_cursor >= frames {
+                self.active_chunk = None;
+            }
+        }
+
+        if let Some(pts) = last_pts {
+            self.clock.update_from_audio_callback(pts);
+            self.last_reported_pts = Some(pts);
+        }
+
+        AudioRenderStats {
+            requested_frames,
+            rendered_frames,
+            silence_frames: requested_frames.saturating_sub(rendered_frames),
+            clock_updated_to: last_pts,
+        }
+    }
+
     pub fn into_cpal_callback(
         mut self,
     ) -> impl FnMut(&mut [f32], &OutputCallbackInfo) + Send + 'static {
@@ -394,7 +476,6 @@ mod tests {
             MediaTime::from_millis(10),
             ClockConfig::default(),
         ));
-        clock.pause();
 
         let (mut ingress, mut callback) = AudioClockBridge::new(
             clock.clone(),
@@ -421,6 +502,63 @@ mod tests {
         assert_eq!(stats.silence_frames, 0);
         assert!(stats.clock_updated_to.is_some());
         assert!(clock.current_pts().as_micros() >= MediaTime::from_millis(1_000).as_micros());
+    }
+
+    #[test]
+    fn double_rate_consumes_source_twice_as_fast() {
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        clock.set_playback_rate(2.0).unwrap();
+        let (mut ingress, mut callback) = AudioClockBridge::new(
+            clock,
+            AudioClockConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                queue_capacity: 4,
+            },
+        )
+        .unwrap()
+        .split();
+        ingress
+            .push_interleaved_f32(MediaTime::ZERO, vec![0.5; 8 * 2])
+            .unwrap();
+
+        let mut output = vec![0.0_f32; 4 * 2];
+        let stats = callback.render_interleaved(&mut output).unwrap();
+        assert_eq!(stats.rendered_frames, 4);
+        // 4 output frames at 2x consume 8 source frames.
+        assert_eq!(
+            stats.clock_updated_to.unwrap().as_micros(),
+            8 * 1_000_000 / 48_000
+        );
+    }
+
+    #[test]
+    fn paused_callback_keeps_queued_audio_and_clock() {
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        clock.pause();
+        let (mut ingress, mut callback) = AudioClockBridge::new(
+            clock.clone(),
+            AudioClockConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                queue_capacity: 4,
+            },
+        )
+        .expect("bridge should be created")
+        .split();
+        ingress
+            .push_interleaved_f32(MediaTime::from_millis(1_000), vec![0.5; 4 * 2])
+            .expect("chunk should be queued");
+
+        let mut output = vec![1.0_f32; 4 * 2];
+        let stats = callback
+            .render_interleaved(&mut output)
+            .expect("callback render should succeed");
+
+        assert_eq!(stats.rendered_frames, 0);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(callback.queued_chunks(), 1);
+        assert!(clock.current_pts().as_micros() < 1_000_000);
     }
 
     #[test]
