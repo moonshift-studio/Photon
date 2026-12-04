@@ -10,14 +10,17 @@ use ffmpeg_next as ffmpeg;
 
 use crate::{
     codec_parameters::{ParametersSlot, StreamKey, StreamParameters},
-    core::{ColorRange, ColorSpace, ColorTransfer, MediaTime, StreamKind, VideoPixelFormat},
+    core::{
+        ColorRange, ColorSpace, ColorTransfer, HdrMetadata, MediaTime, StreamKind,
+        VideoPixelFormat,
+    },
     demuxer::DemuxedPacket,
     error::{EngineError, Result},
-    events::{EventSink, PlaybackEvent, SubtitleCue},
+    events::{SubtitleBitmap, SubtitleCue},
 };
 
 use super::{
-    AudioDecoderWorker, DecodedAudioFrame, DecodedVideoFrame, DecoderControl,
+    AudioDecoderWorker, DecodedAudioFrame, DecodedSubtitleCue, DecodedVideoFrame, DecoderControl,
     SubtitleDecoderWorker, VideoDecoderWorker, VideoPlane, VideoPlanes,
 };
 
@@ -660,7 +663,7 @@ impl VideoStreamDecoderState {
         let duration = packet.duration;
         let planes = copy_video_planes(source_frame, pixel_format)?;
 
-        Ok(DecodedVideoFrame::new(
+        let mut decoded = DecodedVideoFrame::new(
             packet.stream_index,
             pts,
             duration,
@@ -672,7 +675,13 @@ impl VideoStreamDecoderState {
             color_transfer,
             sample_aspect_ratio,
             planes,
-        ))
+        );
+        // Side data is read from the original frame: the scaler output drops
+        // it, so reading from `source_frame` would lose it on converted
+        // frames.
+        decoded.hdr_metadata = parse_hdr_metadata(frame);
+
+        Ok(decoded)
     }
 
     fn convert_frame_to_yuv420p(
@@ -1204,6 +1213,75 @@ fn map_color_transfer(transfer: ffmpeg::color::TransferCharacteristic) -> ColorT
     }
 }
 
+/// Largest luminance that is meaningful in the PQ range, in cd/m2. Values
+/// beyond it (or non-positive/non-finite ones) are treated as absent.
+const MAX_MEANINGFUL_NITS: f64 = 10_000.0;
+
+/// Reads HDR mastering metadata (SMPTE ST 2086 + CTA-861.3) from frame side
+/// data, returning `None` when the frame carries none of it.
+///
+/// `ffmpeg-next` exposes side data as raw bytes and does not bind the payload
+/// structs, so the two fixed FFmpeg layouts are decoded directly:
+///
+/// - `AVContentLightMetadata` = `unsigned MaxCLL; unsigned MaxFALL;` in
+///   cd/m2 (8 bytes).
+/// - `AVMasteringDisplayMetadata` (88 bytes): `display_primaries[3][2]`,
+///   `white_point[2]`, `min_luminance`, `max_luminance` as `AVRational`
+///   (num/den in cd/m2), then `int has_primaries` and `int has_luminance`.
+fn parse_hdr_metadata(frame: &ffmpeg::frame::Video) -> Option<HdrMetadata> {
+    let mut metadata = HdrMetadata::default();
+
+    if let Some(side_data) = frame.side_data(ffmpeg::util::frame::side_data::Type::ContentLightLevel)
+    {
+        let data = side_data.data();
+        if data.len() >= 8 {
+            metadata.max_cll = sanitize_nits(f64::from(u32_ne(data, 0)));
+            metadata.max_fall = sanitize_nits(f64::from(u32_ne(data, 4)));
+        }
+    }
+
+    if let Some(side_data) =
+        frame.side_data(ffmpeg::util::frame::side_data::Type::MasteringDisplayMetadata)
+    {
+        let data = side_data.data();
+        if data.len() >= 88 {
+            let has_luminance = i32_ne(data, 84) != 0;
+            if has_luminance {
+                let num = i32_ne(data, 72);
+                let den = i32_ne(data, 76);
+                if den > 0 {
+                    metadata.mastering_max_luminance =
+                        sanitize_nits(f64::from(num) / f64::from(den));
+                }
+            }
+        }
+    }
+
+    metadata.is_present().then_some(metadata)
+}
+
+fn sanitize_nits(nits: f64) -> Option<f64> {
+    (nits.is_finite() && nits > 0.0 && nits <= MAX_MEANINGFUL_NITS).then_some(nits)
+}
+
+/// Reads a native-endian `u32` from an FFmpeg struct's raw bytes.
+fn u32_ne(data: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(
+        data[offset..offset + 4]
+            .try_into()
+            .expect("caller validated the byte range"),
+    )
+}
+
+/// Reads a native-endian `i32` from an FFmpeg struct's raw bytes.
+fn i32_ne(data: &[u8], offset: usize) -> i32 {
+    i32::from_ne_bytes(
+        data[offset..offset + 4]
+            .try_into()
+            .expect("caller validated the byte range"),
+    )
+}
+
 fn media_time_to_ticks(time: MediaTime, time_base: ffmpeg::Rational) -> Option<i64> {
     let num = f64::from(time_base.numerator());
     let den = f64::from(time_base.denominator());
@@ -1315,7 +1393,7 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
         self: Box<Self>,
         packet_rx: Receiver<DemuxedPacket>,
         control_rx: Receiver<DecoderControl>,
-        event_sink: EventSink,
+        cue_tx: Sender<DecodedSubtitleCue>,
     ) -> Result<()> {
         ffmpeg::init()
             .map_err(|err| subtitle_backend_error(format!("failed to initialize ffmpeg: {err}")))?;
@@ -1404,7 +1482,7 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
                 continue;
             };
 
-            if let Err(err) = stream_decoder.decode_packet(&packet, &event_sink) {
+            if let Err(err) = stream_decoder.decode_packet(&packet, &cue_tx) {
                 // Subtitle decode failures are cosmetic; never let one kill
                 // the worker (and with it the rest of the pipeline).
                 decode_errors.report(&format!(
@@ -1491,7 +1569,7 @@ impl SubtitleStreamDecoderState {
         Ok(Self { time_base, decoder })
     }
 
-    fn decode_packet(&mut self, packet: &DemuxedPacket, event_sink: &EventSink) -> Result<()> {
+    fn decode_packet(&mut self, packet: &DemuxedPacket, cue_tx: &Sender<DecodedSubtitleCue>) -> Result<()> {
         if packet.payload.is_empty() {
             return Ok(());
         }
@@ -1500,12 +1578,12 @@ impl SubtitleStreamDecoderState {
         let mut subtitle = ffmpeg::Subtitle::new();
 
         match self.decoder.decode(&ff_packet, &mut subtitle) {
-            Ok(true) => self.emit_cue(&subtitle, packet, event_sink),
+            Ok(true) => self.emit_cue(&subtitle, packet, cue_tx),
             Ok(false) => {}
             Err(err) => {
-                // Subtitle streams frequently contain packets the text
-                // decoder rejects (bitmap-only cues, malformed lines);
-                // tolerate them to keep the cue stream alive.
+                // Subtitle streams frequently contain packets the decoder
+                // rejects (malformed or fragmented lines); tolerate them to
+                // keep the cue stream alive.
                 eprintln!(
                     "subtitle decode failed for stream {}: {err}",
                     packet.stream_index
@@ -1520,7 +1598,7 @@ impl SubtitleStreamDecoderState {
         &self,
         subtitle: &ffmpeg::Subtitle,
         packet: &DemuxedPacket,
-        event_sink: &EventSink,
+        cue_tx: &Sender<DecodedSubtitleCue>,
     ) {
         // FFmpeg's subtitle decode path rescales AVSubtitle.pts into
         // AV_TIME_BASE (microseconds) using the configured packet timebase,
@@ -1537,38 +1615,287 @@ impl SubtitleStreamDecoderState {
             return;
         }
 
-        let mut lines: Vec<String> = Vec::new();
+        let mut text_lines: Vec<String> = Vec::new();
+        let mut bitmaps: Vec<SubtitleBitmap> = Vec::new();
         for rect in subtitle.rects() {
             match rect {
                 ffmpeg::codec::subtitle::Rect::Text(text) => {
-                    lines.push(text.get().to_string());
+                    text_lines.push(text.get().to_string());
                 }
                 ffmpeg::codec::subtitle::Rect::Ass(ass) => {
-                    lines.push(ass.get().to_string());
+                    text_lines.push(ass_dialogue_text(ass.get()));
+                }
+                ffmpeg::codec::subtitle::Rect::Bitmap(_) => {
+                    // SAFETY: the rect belongs to the AVSubtitle decoded
+                    // above, which outlives this conversion.
+                    let converted =
+                        unsafe { bitmap_rect_to_rgba(rect.as_ptr()) };
+                    match converted {
+                        Some(layer) => bitmaps.push(layer),
+                        None => eprintln!(
+                            "bitmap subtitle cue for stream {} has no decodable pixels; skipping the image",
+                            packet.stream_index
+                        ),
+                    }
                 }
                 _ => {}
             }
         }
 
-        let text = lines.join("\n");
-        if text.trim().is_empty() {
+        let text = text_lines.join("\n");
+        let bitmap = merge_bitmaps(bitmaps);
+
+        if text.trim().is_empty() && bitmap.is_none() {
             return;
         }
 
-        event_sink.send(PlaybackEvent::SubtitleCue(SubtitleCue {
+        let cue = SubtitleCue {
             start_micros: start.as_micros(),
             end_micros: end.as_micros(),
             text,
-        }));
+            bitmap,
+        };
+
+        // Bounded channel: backpressure when the scheduler cannot keep up is
+        // strictly better than unbounded growth (the scheduler only stalls
+        // when its consumer is gone anyway).
+        let _ = cue_tx.send(DecodedSubtitleCue {
+            source_uri: packet.source_uri.clone(),
+            cue,
+        });
     }
+}
+
+/// Converts a decoded ASS/SSA subtitle string into plain dialogue text.
+///
+/// ASS rects carry dialogue lines in two shapes:
+///
+/// - Real ASS/SSA content (the `ass` codec) yields full `Dialogue:` lines
+///   with ten comma-separated fields: `Layer, Start, End, Style, Name,
+///   MarginL, MarginR, MarginV, Effect, Text` (only the final `Text` field
+///   is displayed, and it may itself contain commas).
+/// - Converted text codecs (SRT, WebVTT-flavoured text, tx3g) yield the same
+///   fields without the `Dialogue:` marker and without the `End` field, so
+///   nine fields.
+///
+/// Both shapes are recognized by checking whether the third field is a
+/// timestamp (the `End` field). The parser strips the prefix fields, drops
+/// `{\...}` override blocks, and translates ASS escapes (`\N`/`\n` become
+/// line breaks, `\h` becomes a space). Lines that parse to no dialogue
+/// (headers, `Comment:` lines) are dropped.
+pub(crate) fn ass_dialogue_text(ass: &str) -> String {
+    let mut lines = Vec::new();
+    for line in ass.lines() {
+        let Some(dialog) = ass_dialogue_fields(line) else {
+            continue;
+        };
+
+        let text = strip_ass_overrides(dialog);
+        if !text.is_empty() {
+            lines.push(text);
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Splits one dialogue line into its displayable text field.
+///
+/// Returns `None` when the line is not a dialogue line (headers, `Comment:`
+/// lines) or does not have the expected field count.
+fn ass_dialogue_fields(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let marked = trimmed
+        .strip_prefix("Dialogue:")
+        .or_else(|| trimmed.strip_prefix("dialogue:"))
+        .map(|rest| rest.trim_start());
+    let fields = marked.unwrap_or(trimmed);
+
+    // A dialogue line begins with a numeric layer (`Marked=0` for legacy
+    // SSA); anything else is not spoken content.
+    if !starts_numeric_or_marked(fields) {
+        return None;
+    }
+
+    // The third field decides the shape: a timestamp (`0:00:02.50`) means
+    // the full `Dialogue:` form with an `End` field, anything else is the
+    // converted form without it.
+    let has_end_field = nth_field(fields, 2)?.contains(':');
+    let text_commas = if has_end_field { 9 } else { 8 };
+
+    let text = split_after(fields, text_commas)?.trim();
+    if text.is_empty() {
+        return None;
+    }
+
+    Some(text)
+}
+
+/// The `index`-th comma-separated field (zero-based).
+fn nth_field(fields: &str, index: usize) -> Option<&str> {
+    let mut rest = fields;
+    for _ in 0..index {
+        let comma = rest.find(',')?;
+        rest = &rest[comma + 1..];
+    }
+    Some(rest.split(',').next().unwrap_or(rest))
+}
+
+/// Everything after the `count`-th comma.
+fn split_after(fields: &str, count: usize) -> Option<&str> {
+    let mut rest = fields;
+    for _ in 0..count {
+        let comma = rest.find(',')?;
+        rest = &rest[comma + 1..];
+    }
+    Some(rest)
+}
+
+/// Whether `field` begins like a layer field (`0`, `Marked=0`, ...).
+fn starts_numeric_or_marked(fields: &str) -> bool {
+    fields
+        .strip_prefix("Marked=")
+        .map_or_else(
+            || fields.chars().next().is_some_and(|first| first.is_ascii_digit()),
+            |rest| rest.chars().next().is_some_and(|first| first.is_ascii_digit()),
+        )
+}
+
+/// Removes `{\...}` inline override blocks and expands ASS escapes.
+fn strip_ass_overrides(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('}') else {
+            // Unterminated block: everything from `{` on is an override.
+            return out;
+        };
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+
+    out.replace("\\N", "\n")
+        .replace("\\n", "\n")
+        .replace("\\h", " ")
+}
+
+/// Converts one decoded bitmap subtitle rect into a packed RGBA8 layer.
+///
+/// Bitmap subtitle formats (PGS, DVB, DVD) store palette-indexed pixels in
+/// `data[0]` (with `linesize[0]` stride) and an ARGB palette in `data[1]`:
+/// little-endian `0xAABBGGRR` words, so the byte order per entry is B, G, R,
+/// A. A `None` result means the rect cannot be converted (no pixels or no
+/// palette) and the image should be skipped.
+unsafe fn bitmap_rect_to_rgba(
+    rect: *const ffmpeg::ffi::AVSubtitleRect,
+) -> Option<SubtitleBitmap> {
+    // SAFETY: the pointer belongs to the AVSubtitle the caller just decoded;
+    // its planes, linesize, and palette stay valid for as long as the
+    // subtitle is alive, which covers the copy below.
+    let rect: &ffmpeg::ffi::AVSubtitleRect = unsafe { &*rect };
+
+    let width = rect.w.max(0) as u32;
+    let height = rect.h.max(0) as u32;
+    let stride = rect.linesize[0].max(0) as usize;
+    let indices = rect.data[0].cast_const();
+    let palette = rect.data[1].cast_const();
+    if width == 0 || height == 0 || stride == 0 || indices.is_null() || palette.is_null() {
+        return None;
+    }
+
+    let palette_words = palette.cast::<u32>();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+
+    // SAFETY: every subtitle bitmap format stores a 256-entry palette in
+    // data[1], which covers any 8-bit pixel index; the index plane has
+    // `height` rows of `stride` bytes.
+    for y in 0..height as usize {
+        let row = unsafe { std::slice::from_raw_parts(indices.add(y * stride), width as usize) };
+        for &index in row {
+            let entry = unsafe { *palette_words.add(index as usize) };
+            // Little-endian palette word: B, G, R, A bytes.
+            rgba.extend_from_slice(&entry.to_le_bytes());
+        }
+    }
+
+    Some(SubtitleBitmap {
+        rgba: Arc::from(rgba.into_boxed_slice()),
+        width,
+        height,
+        x: rect.x.max(0) as u32,
+        y: rect.y.max(0) as u32,
+    })
+}
+
+/// Composites decoded bitmap rects into one layer covering their union.
+///
+/// Bitmap subtitle packets usually carry a single rect; multiple rects are
+/// composited over each other in decode order so nothing is dropped.
+fn merge_bitmaps(mut bitmaps: Vec<SubtitleBitmap>) -> Option<SubtitleBitmap> {
+    let first = bitmaps.pop()?;
+    if bitmaps.is_empty() {
+        return Some(first);
+    }
+
+    let mut origin_x = first.x;
+    let mut origin_y = first.y;
+    let mut extent_x = first.x + first.width;
+    let mut extent_y = first.y + first.height;
+    for layer in &bitmaps {
+        origin_x = origin_x.min(layer.x);
+        origin_y = origin_y.min(layer.y);
+        extent_x = extent_x.max(layer.x + layer.width);
+        extent_y = extent_y.max(layer.y + layer.height);
+    }
+
+    let width = extent_x - origin_x;
+    let height = extent_y - origin_y;
+    let mut canvas = vec![0u8; width as usize * height as usize * 4];
+    for layer in std::iter::once(first).chain(bitmaps) {
+        let base_x = (layer.x - origin_x) as usize;
+        let base_y = (layer.y - origin_y) as usize;
+        let row_bytes = layer.width as usize * 4;
+        for row in 0..layer.height as usize {
+            let src = &layer.rgba[row * row_bytes..(row + 1) * row_bytes];
+            let dst_row = (base_y + row) * width as usize * 4 + base_x * 4;
+            for (dst, src) in canvas[dst_row..dst_row + src.len()]
+                .chunks_exact_mut(4)
+                .zip(src.chunks_exact(4))
+            {
+                let alpha = u32::from(src[3]);
+                if alpha == 255 {
+                    dst.copy_from_slice(src);
+                } else if alpha > 0 {
+                    // Porter-Duff "over" on straight alpha.
+                    for (channel, source) in dst.iter_mut().zip(src.iter()).take(3) {
+                        *channel = ((u32::from(*source) * alpha
+                            + u32::from(*channel) * (255 - alpha))
+                            / 255) as u8;
+                    }
+                    dst[3] = u32::from(dst[3]).max(alpha) as u8;
+                }
+            }
+        }
+    }
+
+    Some(SubtitleBitmap {
+        rgba: Arc::from(canvas.into_boxed_slice()),
+        width,
+        height,
+        x: origin_x,
+        y: origin_y,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use ffmpeg_next as ffmpeg;
+    use std::sync::Arc;
 
-    use super::{map_color_transfer, map_pixel_format};
+    use super::{ass_dialogue_text, map_color_transfer, map_pixel_format, merge_bitmaps};
     use crate::core::{ColorTransfer, VideoPixelFormat};
+    use crate::events::SubtitleBitmap;
 
     #[test]
     fn unsupported_pixel_formats_trigger_auto_convert() {
@@ -1605,5 +1932,80 @@ mod tests {
             map_color_transfer(ffmpeg::color::TransferCharacteristic::Unspecified),
             ColorTransfer::Sdr
         );
+    }
+
+    #[test]
+    fn ass_dialogue_fields_and_tags_are_stripped() {
+        let line = "Dialogue: 0,0:00:00.20,0:00:02.50,Default,,0,0,0,,Hello {\\i1}world{\\i0}!";
+        assert_eq!(ass_dialogue_text(line), "Hello world!");
+
+        // Text with commas survives: everything past the ninth comma is text.
+        let commas = "Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,-1, 2, 3";
+        assert_eq!(ass_dialogue_text(commas), "-1, 2, 3");
+    }
+
+    #[test]
+    fn srt_converted_ass_lines_parse_without_dialogue_prefix() {
+        // SRT (and similar) codecs are converted to ASS without the
+        // `Dialogue:` marker and without the `End` field.
+        assert_eq!(
+            ass_dialogue_text("0,0,Default,,0,0,0,,Hello cue one"),
+            "Hello cue one"
+        );
+        assert_eq!(
+            ass_dialogue_text("0,1.5,Sign,,0,0,0,,-1, 2, 3"),
+            "-1, 2, 3"
+        );
+    }
+
+    #[test]
+    fn ass_dialogue_escapes_are_translated() {
+        let line = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,line one\\Nline two\\hend";
+        assert_eq!(ass_dialogue_text(line), "line one\nline two end");
+    }
+
+    #[test]
+    fn ass_non_dialogue_lines_are_dropped() {
+        let input = "[Script Info]\nTitle: test\nComment: not spoken\n";
+        assert_eq!(ass_dialogue_text(input), "");
+
+        let mixed = "Comment: notes\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,shown";
+        assert_eq!(ass_dialogue_text(mixed), "shown");
+    }
+
+    #[test]
+    fn ass_unterminated_override_block_is_dropped() {
+        let line = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,text {\\i1never closed";
+        assert_eq!(ass_dialogue_text(line), "text ");
+    }
+
+    #[test]
+    fn ass_malformed_dialogue_line_yields_nothing() {
+        // An `End`-timestamp line missing its fixed fields is not
+        // salvageable: silently exposing the tail would corrupt the text.
+        let line = "Dialogue: 0,0:00:00.00,0:00:01.00,Default,just text";
+        assert_eq!(ass_dialogue_text(line), "");
+    }
+
+    #[test]
+    fn merged_bitmap_covers_union_of_rects() {
+        let layer = |x: u32, y: u32, width: u32, height: u32, rgba: &[u8]| SubtitleBitmap {
+            rgba: Arc::from(rgba),
+            width,
+            height,
+            x,
+            y,
+        };
+
+        let first = layer(0, 0, 1, 1, &[1, 2, 3, 255]);
+        let second = layer(2, 1, 1, 1, &[4, 5, 6, 0]);
+
+        let merged = merge_bitmaps(vec![first, second]).expect("two rects merge into one canvas");
+        assert_eq!((merged.x, merged.y, merged.width, merged.height), (0, 0, 3, 2));
+
+        // The opaque pixel is composited at its original position; the
+        // fully transparent pixel stays transparent.
+        assert_eq!(&merged.rgba[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&merged.rgba[2 * 4..3 * 4], &[0, 0, 0, 0]);
     }
 }

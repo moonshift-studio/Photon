@@ -64,6 +64,14 @@ no external media:
 | --- | --- |
 | `hls_master_exposes_variants_and_switches_quality` | Master opens with `variants` + `active_variant`; no-op switch; out-of-range rejection; `VariantSwitched`; decode switches resolution; position survives the switch |
 | `switch_variant_requires_a_loaded_adaptive_source` | Switching without a loaded source fails cleanly |
+| `adaptive_bitrate_supervisor_climbs_to_the_top_variant` | With `RuntimeConfig::adaptive_bitrate` enabled, measured throughput drives a `VariantSwitched` to the top variant (skips when the FFmpeg build exposes no variant bandwidth) |
+
+The runtime unit tests (`src/engine/runtime.rs`) add headless coverage for the
+same controls with probe backends: `switch_streams_applies_selection_mid_playback`
+(merged selection, `TracksSwitched`, selection getter),
+`switch_streams_noop_and_validation` (no-op, unknown index, kind/index
+mismatch, no-source rejection) and the pure ABR policy tests
+(`abr_decision_*`).
 
 ## CI
 

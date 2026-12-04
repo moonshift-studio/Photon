@@ -37,8 +37,8 @@ WMA, Speex, and many more.
 
 ### Subtitles
 
-SRT, ASS/SSA, WebVTT, MicroDVD, SubViewer, text formats. Bitmap subtitles (PGS,
-DVD, DVB) are decoded only enough to be skipped.
+SRT, ASS/SSA, WebVTT, MicroDVD, SubViewer, text formats. Bitmap subtitles
+(PGS, DVD, DVB) decode into RGBA `SubtitleCue::bitmap` payloads.
 
 ### Still images
 
@@ -68,18 +68,21 @@ Even when FFmpeg can decode a format, the engine imposes some rules:
 
 ### Subtitles
 
-- Text and ASS cues are delivered as events.
-- Bitmap subtitles are skipped.
-- No on-screen subtitle rendering is provided.
+- Text and ASS cues are delivered at their display time (scheduled against
+  the playback clock); ASS formatting tags are stripped.
+- Bitmap subtitles decode to RGBA images with frame placement.
+- No on-screen subtitle rendering is provided (consumers draw cues
+  themselves).
 
 ### HDR
 
 - `Hdr10` (PQ) and `Hlg` transfer characteristics are detected and exposed on
   frames.
 - The windowed GPU shader and the offscreen converter both tone-map to SDR
-  (BT.2390 EETF, BT.2020 → BT.709, sRGB encode). Mastering metadata
-  (MaxCLL/MaxFALL) is not parsed; a 1000 cd/m² source peak is assumed. Opt out
-  with `ToneMappingMode::Clip`.
+  (BT.2390 EETF, BT.2020 → BT.709, sRGB encode). The tone-mapping source peak
+  comes from the frame's mastering metadata (MaxCLL preferred, else the ST
+  2086 mastering display peak; MaxFALL is exposed alongside); sources without
+  side data assume a 1000 cd/m² peak. Opt out with `ToneMappingMode::Clip`.
 
 ## Network and protocols
 
@@ -116,7 +119,8 @@ The engine reports the concrete stream codec name in `MediaInfo` (for example
 ## Known gaps
 
 - No hardware-accelerated decode (NVDEC/D3D11VA) — software decode only.
-- HDR tone mapping assumes a fixed 1000 cd/m² source peak (no MaxCLL parsing).
+- HDR sources without MaxCLL/mastering side data fall back to a 1000 cd/m²
+  tone-mapping peak; MaxFALL is surfaced but not used for tone mapping.
 - No network streaming in the current build.
-- Track selection is per-kind at load time only; no mid-playback switching.
-- No subtitle rendering.
+- No on-screen subtitle rendering (cues are decoded, scheduled, and exposed;
+  compositing/rasterizing them is the consumer's job).

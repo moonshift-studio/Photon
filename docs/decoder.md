@@ -22,6 +22,7 @@ pub struct DecodedVideoFrame {
     pub color_space: ColorSpace,
     pub color_range: ColorRange,
     pub color_transfer: ColorTransfer,
+    pub hdr_metadata: Option<HdrMetadata>,
     pub sample_aspect_ratio: (u32, u32),
     pub planes: VideoPlanes,
 }
@@ -110,6 +111,21 @@ offscreen converter tone-map them to SDR by default (BT.2390 EETF — see
 [renderer.md](renderer.md)). Opt out with `ToneMappingMode::Clip` if you want
 to apply your own mapping.
 
+### HDR mastering metadata
+
+Per frame, the decoder reads the SMPTE ST 2086 and CTA-861.3 side data into
+`hdr_metadata: Option<HdrMetadata>` (in cd/m², all fields `None` when absent):
+
+| Source | Mapped value |
+| --- | --- |
+| `AV_FRAME_DATA_CONTENT_LIGHT_LEVEL` | `max_cll` (MaxCLL), `max_fall` (MaxFALL) |
+| `AV_FRAME_DATA_MASTERING_DISPLAY_METADATA` | `mastering_max_luminance` (when `has_luminance`) |
+
+Side data is read from the original decoded frame, so it survives the
+YUV420P down-conversion. `source_peak_or(fallback)` picks the tone-mapping
+peak (MaxCLL → mastering peak → fallback); the CPU converter and the GPU
+shader both use it, with a 1000 cd/m² fallback for untagged sources.
+
 ### PTS and aspect ratio
 
 - PTS comes from the frame timestamp, then the packet PTS, then zero.
@@ -152,14 +168,22 @@ impl FfmpegSubtitleDecoder {
 }
 ```
 
-- Emits `PlaybackEvent::SubtitleCue` with start/end microseconds and text.
-- Text rects and ASS rects are collected; other rect types are ignored.
-- Empty/whitespace cues are dropped.
-- Decode errors are logged to stderr and do not stop the stream (bitmap cues and
-  malformed lines are common).
+- Sends `DecodedSubtitleCue` values (cue plus source URI) into the runtime's
+  cue channel; the subtitle scheduler publishes them at display time (see
+  [events.md](events.md#subtitles)).
+- Text rects are collected verbatim; ASS rects are reduced to dialogue text
+  (prefix fields, `{\...}` override blocks, and escapes stripped).
+- Bitmap rects (PGS, DVB, DVD) are converted to a packed RGBA8
+  `SubtitleBitmap` using the rect's palette; multiple rects of one cue are
+  composited into one image. Rects without pixels/palette are skipped with a
+  log line.
+- Empty/whitespace cues without a bitmap are dropped.
+- Decode errors are logged to stderr and do not stop the stream (malformed
+  lines are common).
 
-The engine does not render subtitles or schedule them; see
-[events.md](events.md#subtitles).
+The engine schedules cues but does not render them into video frames; see
+[events.md](events.md#subtitles) and
+[limitations.md](limitations.md#subtitles).
 
 ## Traits and noop decoders
 
@@ -173,7 +197,7 @@ pub trait AudioDecoderWorker: Send + 'static {
 }
 
 pub trait SubtitleDecoderWorker: Send + 'static {
-    fn run(self: Box<Self>, packet_rx, control_rx, event_sink) -> Result<()>;
+    fn run(self: Box<Self>, packet_rx, control_rx, cue_tx) -> Result<()>;
 }
 ```
 
@@ -190,6 +214,6 @@ worker must:
 
 1. Drain `control_rx` and handle `SetSource`/`Flush`/`FlushAndSync`/`Shutdown`.
 2. Consume matching packets from `packet_rx`.
-3. Push frames (video/audio) or emit events (subtitles).
+3. Push frames (video/audio) or send cues (subtitles).
 4. Return `Ok(())` on shutdown and errors as `EngineError::Backend` /
    `ChannelDisconnected`.

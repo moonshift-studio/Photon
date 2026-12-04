@@ -103,6 +103,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             color_transfer: ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![0; 16], 4),

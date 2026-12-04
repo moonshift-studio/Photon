@@ -15,7 +15,7 @@ use crate::{
     core::MediaTime,
     demuxer::MediaSource,
     engine::{EngineBuilder, EngineRuntime, PipelineBackends, PlaybackState},
-    events::PlaybackEvent,
+    events::{PlaybackEvent, SubtitleCue},
     renderer::{
         LatestFrameRenderer, LatestFrameSlot, RenderFrame, VulkanPresentConfig,
         VulkanPresentRenderer,
@@ -135,6 +135,9 @@ struct WindowedApp {
     playing: bool,
     frames_presented: u64,
     last_title_update: Instant,
+    /// Cue currently displayed at the playback position (from
+    /// `SubtitleCue`/`SubtitleCleared` events), surfaced in the window title.
+    active_subtitle: Option<SubtitleCue>,
 }
 
 impl WindowedApp {
@@ -153,6 +156,7 @@ impl WindowedApp {
             playing: false,
             frames_presented: 0,
             last_title_update: Instant::now(),
+            active_subtitle: None,
         }
     }
 
@@ -268,6 +272,17 @@ impl WindowedApp {
                         self.playing = false;
                         self.update_title();
                     }
+                    // Cues arrive when they become displayable; the runtime
+                    // clears the display state itself, so the title just
+                    // mirrors the latest transition.
+                    PlaybackEvent::SubtitleCue(cue) => {
+                        self.active_subtitle = Some(cue);
+                        self.update_title();
+                    }
+                    PlaybackEvent::SubtitleCleared => {
+                        self.active_subtitle = None;
+                        self.update_title();
+                    }
                     _ => {}
                 }
             }
@@ -345,6 +360,7 @@ impl WindowedApp {
             }
         }
 
+        self.active_subtitle = None;
         self.renderer = None;
         self.window = None;
     }
@@ -355,8 +371,32 @@ impl WindowedApp {
         };
 
         let state = if self.playing { "playing" } else { "paused" };
+        // A readable one-line slice of the active cue; bitmap cues carry an
+        // image rather than text, so they surface as their placement.
+        let subtitle = self
+            .active_subtitle
+            .as_ref()
+            .map(|cue| {
+                if let Some(bitmap) = &cue.bitmap {
+                    format!(
+                        "[bitmap {}x{} @{}x{}]",
+                        bitmap.width, bitmap.height, bitmap.x, bitmap.y
+                    )
+                } else {
+                    cue.text.replace('\n', " ␍ ")
+                }
+            })
+            .map(|text| {
+                let mut truncated: String = text.chars().take(48).collect();
+                if text.chars().count() > 48 {
+                    truncated.push('…');
+                }
+                format!(" | {}", truncated.replace(['|', '\n'], " ").trim())
+            })
+            .unwrap_or_default();
+
         window.set_title(&format!(
-            "Media Playback Engine | {state} | {} | {} frames",
+            "Media Playback Engine | {state} | {} | {} frames{subtitle}",
             self.source, self.frames_presented
         ));
     }

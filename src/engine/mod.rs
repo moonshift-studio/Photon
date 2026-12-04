@@ -1,6 +1,11 @@
 mod builder;
 mod runtime;
 mod state;
+mod subtitle_scheduler;
+
+pub(crate) use subtitle_scheduler::{
+    ActiveSubtitleSlot, SchedulerControl, run_subtitle_scheduler,
+};
 
 use std::{
     sync::Arc,
@@ -19,7 +24,9 @@ use crate::{
 };
 
 pub use builder::EngineBuilder;
-pub use runtime::{EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig};
+pub use runtime::{
+    AdaptiveBitrateConfig, EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig,
+};
 pub use state::{EngineCommand, PlaybackState};
 
 #[derive(Debug, Clone)]

@@ -12,16 +12,19 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounde
 use crate::{
     audio::{AudioFrameSink, AudioSinkControl, NullAudioSink, run_audio_sink_loop},
     clock::MasterClock,
-    core::MediaTime,
+    core::{MediaTime, StreamKind},
     decoder::{
-        AudioDecoderWorker, DecoderControl, NoopAudioDecoder, NoopSubtitleDecoder,
-        NoopVideoDecoder, SubtitleDecoderWorker, VideoDecoderWorker,
+        AudioDecoderWorker, DecodedSubtitleCue, DecoderControl, NoopAudioDecoder,
+        NoopSubtitleDecoder, NoopVideoDecoder, SubtitleDecoderWorker, VideoDecoderWorker,
     },
     decoder::{DecodedAudioFrame, DecodedVideoFrame},
-    demuxer::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, NoopDemuxer},
+    demuxer::{
+        DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, NoopDemuxer, StreamSelection,
+    },
     error::{EngineError, Result},
     events::{
-        EventChannels, EventSink, MediaInfo, PlaybackEvent, create_event_channels, run_event_pump,
+        EventChannels, EventSink, MediaInfo, PlaybackEvent, SubtitleCue, VariantInfo,
+        create_event_channels, run_event_pump,
     },
     renderer::{NullRenderer, RenderFrame, RendererControl, VideoRenderer, run_renderer_loop},
 };
@@ -29,13 +32,69 @@ use crate::{
 #[cfg(all(feature = "ffmpeg", feature = "audio"))]
 use crate::audio::{CpalAudioOutputConfig, CpalAudioOutputSink};
 
-use super::{EngineCommand, EngineTick, PlaybackEngine, PlaybackState, build_pipeline_channels};
+use super::{
+    ActiveSubtitleSlot, EngineCommand, EngineTick, PlaybackEngine, PlaybackState, SchedulerControl,
+    build_pipeline_channels, run_subtitle_scheduler,
+};
 
 #[cfg(feature = "ffmpeg")]
 use crate::{
     decoder::{FfmpegAudioDecoder, FfmpegSubtitleDecoder, FfmpegVideoDecoder},
     demuxer::FfmpegDemuxer,
 };
+
+/// Automatic bitrate-switching policy for adaptive sources (HLS masters).
+///
+/// When enabled, a supervisor thread samples the rolling source throughput
+/// (see [`EngineRuntime::source_throughput_bytes_per_sec`]) and moves across
+/// [`MediaInfo::variants`]:
+///
+/// - **Down**: throughput below `down_threshold` of the active variant's
+///   advertised bandwidth switches to the highest variant that fits within
+///   `down_headroom` of the measured throughput (immediately, subject to the
+///   switch cooldown).
+/// - **Up**: throughput covering `up_threshold` of a higher variant's
+///   bandwidth, sustained for `upscale_hold`, switches to the highest such
+///   variant.
+///
+/// Switches reuse [`EngineRuntime::switch_variant`], so they are
+/// position-preserving and emit [`PlaybackEvent::VariantSwitched`]. Local
+/// sources usually saturate the ladder and pin the top variant. Variants
+/// without an advertised bandwidth are never chosen.
+#[derive(Debug, Clone)]
+pub struct AdaptiveBitrateConfig {
+    /// Enables the supervisor. Off by default.
+    pub enabled: bool,
+    /// How often throughput is sampled. Default 1s.
+    pub sample_interval: Duration,
+    /// Minimum time between switches in either direction. Default 10s.
+    pub switch_cooldown: Duration,
+    /// Sustained-headroom duration required before switching up. Default 10s.
+    pub upscale_hold: Duration,
+    /// Switch down when throughput falls below this fraction of the active
+    /// variant's bandwidth. Default 0.8.
+    pub down_threshold: f64,
+    /// A down-switch target must fit within this fraction of the measured
+    /// throughput (20% margin by default). Default 0.8.
+    pub down_headroom: f64,
+    /// Switch up when sustained throughput covers at least this fraction of
+    /// the candidate's bandwidth. Default 1.3.
+    pub up_threshold: f64,
+}
+
+impl Default for AdaptiveBitrateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sample_interval: Duration::from_secs(1),
+            switch_cooldown: Duration::from_secs(10),
+            upscale_hold: Duration::from_secs(10),
+            down_threshold: 0.8,
+            down_headroom: 0.8,
+            up_threshold: 1.3,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -51,6 +110,13 @@ pub struct RuntimeConfig {
     /// Gap without frame production (while playing, before end-of-stream)
     /// that raises [`PlaybackEvent::Buffering`].
     pub buffering_stall_threshold: Duration,
+    /// Automatic bitrate-switching policy for adaptive sources; disabled by
+    /// default (see [`AdaptiveBitrateConfig`]).
+    pub adaptive_bitrate: AdaptiveBitrateConfig,
+    /// Byte budget for the subtitle scheduler's cue retention (expired cues
+    /// kept so backward seeks can re-display them). Oldest expired cues are
+    /// evicted first. Default 8 MiB.
+    pub subtitle_retention_bytes: usize,
 }
 
 impl Default for RuntimeConfig {
@@ -66,6 +132,8 @@ impl Default for RuntimeConfig {
             renderer_idle_wait: Duration::from_millis(8),
             audio_sink_idle_wait: Duration::from_millis(4),
             buffering_stall_threshold: Duration::from_millis(300),
+            adaptive_bitrate: AdaptiveBitrateConfig::default(),
+            subtitle_retention_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -182,8 +250,11 @@ struct WorkerHandles {
     video_decoder: JoinHandle<Result<()>>,
     audio_decoder: JoinHandle<Result<()>>,
     subtitle_decoder: JoinHandle<Result<()>>,
+    subtitle_scheduler: JoinHandle<Result<()>>,
     audio_sink: JoinHandle<Result<()>>,
     renderer: JoinHandle<Result<()>>,
+    /// Adaptive-bitrate supervisor; `None` when disabled.
+    abr: Option<JoinHandle<Result<()>>>,
 }
 
 enum DemuxDispatchControl {
@@ -321,7 +392,25 @@ impl SourceThroughput {
 /// [`PlaybackEvent`]s with [`EngineRuntime::subscribe`]; query position and
 /// metadata with [`EngineRuntime::position`] / [`EngineRuntime::media_info`].
 /// Dropping the runtime shuts the pipeline down.
+///
+/// The command/flush machinery and shared mirror state live in the
+/// [`Arc`-shared `EngineControl`][EngineControl] so pipeline-driving workers
+/// (the adaptive-bitrate supervisor) can execute switches from their own
+/// threads; the runtime handle only owns worker joins and stats receivers.
 pub struct EngineRuntime {
+    control: Arc<EngineControl>,
+    event_rx: Receiver<PlaybackEvent>,
+    queue_receivers: Option<QueueReceivers>,
+    worker_handles: Option<WorkerHandles>,
+    /// Sender to the adaptive-bitrate supervisor; dropped on shutdown to
+    /// stop it. `None` when the supervisor is disabled.
+    abr_control_tx: Option<Sender<AbrControl>>,
+}
+
+/// State shared between the runtime handle and the pipeline-driving
+/// supervisor worker. Everything here is `Send + Sync` and mutated through
+/// locks/atomics, so `&EngineControl` is safe to use from any thread.
+struct EngineControl {
     clock: Arc<MasterClock>,
     playback_state: Mutex<PlaybackState>,
     engine_command_tx: Sender<EngineCommand>,
@@ -332,12 +421,12 @@ pub struct EngineRuntime {
     subtitle_decoder_control_tx: Sender<DecoderControl>,
     audio_sink_control_tx: Sender<AudioSinkControl>,
     renderer_control_tx: Sender<RendererControl>,
+    subtitle_scheduler_control_tx: Sender<SchedulerControl>,
     event_tx: Sender<PlaybackEvent>,
-    event_rx: Receiver<PlaybackEvent>,
     media_info: Arc<Mutex<Option<MediaInfo>>>,
-    /// The most recent `load` argument, kept so quality-variant switches can
-    /// reuse it (explicit audio/subtitle selections survive a switch; only the
-    /// video stream index is rewritten).
+    /// The most recent `load` argument, kept so quality-variant and track
+    /// switches can reuse it (unspecified kinds keep their selection; only
+    /// the explicitly requested kinds are rewritten).
     loaded_source: Mutex<Option<MediaSource>>,
     ended: Arc<AtomicBool>,
     /// Monotonic seek generation, stamped onto packets by the demuxer so
@@ -346,8 +435,20 @@ pub struct EngineRuntime {
     /// Demuxed source bytes and rolling byte-rate, updated by the dispatch
     /// loop and read by `pipeline_stats`/`source_bytes_read`.
     source_throughput: Arc<SourceThroughput>,
-    queue_receivers: Option<QueueReceivers>,
-    worker_handles: Option<WorkerHandles>,
+    /// The cue currently displayable at the playback position, mirrored by
+    /// the subtitle scheduler and served by `active_subtitle()`.
+    active_subtitle: ActiveSubtitleSlot,
+    /// Receiver clone used to drain decoded frames of a previous source
+    /// during `load`. crossbeam receivers share one channel, so this drains
+    /// exactly what the engine would consume. Taken during shutdown (after
+    /// the supervisor has been joined) so blocked senders can observe the
+    /// disconnect.
+    decoded_video_drain: Mutex<Option<Receiver<DecodedVideoFrame>>>,
+}
+
+/// Control message for the adaptive-bitrate supervisor worker.
+enum AbrControl {
+    Shutdown,
 }
 
 impl EngineRuntime {
@@ -398,8 +499,13 @@ impl EngineRuntime {
             bounded::<DemuxedPacket>(config.demux_packet_capacity);
         let (subtitle_packet_tx, subtitle_packet_rx) =
             bounded::<DemuxedPacket>(config.demux_packet_capacity);
+        let (subtitle_cue_tx, subtitle_cue_rx) =
+            bounded::<DecodedSubtitleCue>(config.demux_packet_capacity);
+        let (subtitle_scheduler_control_tx, subtitle_scheduler_control_rx) =
+            bounded::<SchedulerControl>(config.control_capacity);
         let (decoded_audio_tx, decoded_audio_rx) = bounded(config.decoded_audio_capacity);
         let source_throughput = Arc::new(SourceThroughput::default());
+        let active_subtitle: ActiveSubtitleSlot = Arc::new(Mutex::new(None));
 
         // Receiver clones for pipeline_stats(); the originals are consumed by
         // their workers.
@@ -412,9 +518,12 @@ impl EngineRuntime {
             decoded_audio: decoded_audio_rx.clone(),
             render_frames: renderer_ingress.video_rx.clone(),
         };
+        // Second receiver clone used by the shared control state to drain
+        // decoded frames of a previous source during `load`.
+        let decoded_video_drain_rx = engine_channels.decoded_video_rx.clone();
 
         let demuxer = backends.demuxer;
-        let demux_sink = event_sink.clone();
+        let demux_sink = event_sink;
         let demux_thread = spawn_worker_with_events("demux-worker", &events_tx, move || {
             demuxer.run(demux_control_rx, demux_packet_tx, demux_sink)
         })?;
@@ -450,8 +559,27 @@ impl EngineRuntime {
         let subtitle_decoder = backends.subtitle_decoder;
         let subtitle_decoder_thread =
             spawn_worker_with_events("subtitle-decoder-worker", &events_tx, move || {
-                subtitle_decoder.run(subtitle_packet_rx, subtitle_decoder_control_rx, event_sink)
+                subtitle_decoder.run(subtitle_packet_rx, subtitle_decoder_control_rx, subtitle_cue_tx)
             })?;
+
+        let scheduler_clock = clock.clone();
+        let scheduler_slot = active_subtitle.clone();
+        let scheduler_events = events_tx.clone();
+        let scheduler_retention = config.subtitle_retention_bytes;
+        let subtitle_scheduler_thread = spawn_worker_with_events(
+            "subtitle-scheduler-worker",
+            &events_tx,
+            move || {
+                run_subtitle_scheduler(
+                    subtitle_cue_rx,
+                    subtitle_scheduler_control_rx,
+                    scheduler_clock,
+                    scheduler_slot,
+                    scheduler_events,
+                    scheduler_retention,
+                )
+            },
+        )?;
 
         let audio_sink = backends.audio_sink;
         let audio_sink_thread =
@@ -543,7 +671,7 @@ impl EngineRuntime {
             }
         })?;
 
-        Ok(Self {
+        let control = Arc::new(EngineControl {
             clock,
             playback_state: Mutex::new(PlaybackState::Idle),
             engine_command_tx: engine_ingress.command_tx,
@@ -554,13 +682,37 @@ impl EngineRuntime {
             subtitle_decoder_control_tx,
             audio_sink_control_tx,
             renderer_control_tx,
+            subtitle_scheduler_control_tx,
             event_tx: events_tx,
-            event_rx: events_rx,
             media_info,
             loaded_source: Mutex::new(None),
             ended,
             seek_epoch: AtomicU64::new(0),
             source_throughput,
+            active_subtitle,
+            decoded_video_drain: Mutex::new(Some(decoded_video_drain_rx)),
+        });
+
+        // Adaptive-bitrate supervisor: optional background worker that moves
+        // between quality variants based on measured source throughput. It
+        // shares `EngineControl` so it can execute position-preserving
+        // switches itself; shutdown drops `abr_control_tx` and joins it
+        // before any other worker is signaled.
+        let (abr_control_tx, abr_control_rx) = bounded::<AbrControl>(1);
+        let abr_thread = if config.adaptive_bitrate.enabled {
+            let abr_control = control.clone();
+            let abr_config = config.adaptive_bitrate.clone();
+            Some(spawn_worker(
+                "abr-worker",
+                move || run_adaptive_bitrate_worker(abr_control, abr_config, abr_control_rx),
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            control,
+            event_rx: events_rx,
             queue_receivers: Some(queue_receivers),
             worker_handles: Some(WorkerHandles {
                 engine: engine_thread,
@@ -569,24 +721,18 @@ impl EngineRuntime {
                 video_decoder: video_decoder_thread,
                 audio_decoder: audio_decoder_thread,
                 subtitle_decoder: subtitle_decoder_thread,
+                subtitle_scheduler: subtitle_scheduler_thread,
                 audio_sink: audio_sink_thread,
                 renderer: renderer_thread,
+                abr: abr_thread,
             }),
+            abr_control_tx: Some(abr_control_tx),
         })
     }
 
     /// The master clock shared with the audio output; drives A/V pacing.
     pub fn clock(&self) -> &Arc<MasterClock> {
-        &self.clock
-    }
-
-    /// Removes decoded frames of a previous source after a load's decoder
-    /// flushes. Uses the stats receiver clone: crossbeam receivers share one
-    /// channel, so this drains exactly what the engine would consume.
-    fn drain_decoded_video(&self) {
-        if let Some(q) = self.queue_receivers.as_ref() {
-            while q.decoded_video.try_recv().is_ok() {}
-        }
+        &self.control.clock
     }
 
     /// Subscribes to asynchronous playback events.
@@ -599,22 +745,40 @@ impl EngineRuntime {
 
     /// Latest probed metadata for the loaded source, if any.
     pub fn media_info(&self) -> Option<MediaInfo> {
-        match self.media_info.lock() {
+        self.control.media_info()
+    }
+
+    /// Current playback position on the media timeline.
+    pub fn position(&self) -> MediaTime {
+        self.control.clock.current_pts()
+    }
+
+    /// The subtitle cue displayable at the current playback position, if any.
+    ///
+    /// Mirrored by the subtitle scheduler on every display transition, so
+    /// polling consumers can render the active cue without buffering events.
+    /// Cues with `text` carry dialogue text; cues with `bitmap` carry a
+    /// decoded RGBA image to composite over the frame.
+    pub fn active_subtitle(&self) -> Option<SubtitleCue> {
+        match self.control.active_subtitle.lock() {
             Ok(slot) => slot.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    /// Current playback position on the media timeline.
-    pub fn position(&self) -> MediaTime {
-        self.clock.current_pts()
-    }
-
     /// Mirrored playback state, updated on every successful command.
     pub fn playback_state(&self) -> PlaybackState {
-        match self.playback_state.lock() {
-            Ok(state) => *state,
-            Err(poisoned) => *poisoned.into_inner(),
+        self.control.playback_state()
+    }
+
+    /// The per-kind stream selection of the currently loaded source, if any.
+    pub fn stream_selection(&self) -> Option<StreamSelection> {
+        match self.control.loaded_source.lock() {
+            Ok(slot) => slot.as_ref().map(|source| source.stream_selection),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_ref()
+                .map(|source| source.stream_selection),
         }
     }
 
@@ -631,93 +795,58 @@ impl EngineRuntime {
             decoded_video_queued: q.decoded_video.len(),
             decoded_audio_queued: q.decoded_audio.len(),
             render_frames_queued: q.render_frames.len(),
-            source_bytes_read: self.source_throughput.bytes_total(),
-            source_bytes_per_second: self.source_throughput.rate_bytes_per_second(),
+            source_bytes_read: self.control.source_throughput.bytes_total(),
+            source_bytes_per_second: self.control.source_throughput.rate_bytes_per_second(),
         }
     }
 
     /// Total demuxed source payload bytes observed since the runtime spawned,
     /// across all loaded sources.
     pub fn source_bytes_read(&self) -> u64 {
-        self.source_throughput.bytes_total()
+        self.control.source_throughput.bytes_total()
     }
 
     /// Rolling estimate of demuxed bytes per second, when enough traffic has
     /// been observed to fill the first estimation window. `None` before any
     /// packets (or while the source is stalled).
     pub fn source_throughput_bytes_per_sec(&self) -> Option<f64> {
-        self.source_throughput.rate_bytes_per_second()
+        self.control.source_throughput.rate_bytes_per_second()
     }
 
     /// Sets output gain in `[0.0, 1.0]`.
     pub fn set_volume(&self, volume: f32) -> Result<()> {
-        self.send_audio_sink(AudioSinkControl::SetVolume {
+        self.control.send_audio_sink(AudioSinkControl::SetVolume {
             volume: volume.clamp(0.0, 1.0),
         })
     }
 
     /// Mutes or unmutes output without changing the stored gain.
     pub fn set_muted(&self, muted: bool) -> Result<()> {
-        self.send_audio_sink(AudioSinkControl::SetMuted { muted })
+        self.control
+            .send_audio_sink(AudioSinkControl::SetMuted { muted })
     }
 
     /// Sets the wall-clock playback rate. Note: when the CPAL audio sink is
     /// active, the audio clock drives pacing, so this only affects silent
     /// playback.
     pub fn set_playback_rate(&self, rate: f32) -> Result<()> {
-        self.clock.set_playback_rate(rate)
+        self.control.clock.set_playback_rate(rate)
     }
 
     /// Loads a source. Returns immediately; open failures arrive as
     /// [PlaybackEvent::LoadFailed] and metadata as [PlaybackEvent::SourceInfo].
     pub fn load(&self, source: MediaSource) -> Result<()> {
-        let source_uri: Arc<str> = Arc::from(source.uri.as_str());
-        self.ended.store(false, Ordering::Release);
-        if let Ok(mut slot) = self.loaded_source.lock() {
-            *slot = Some(source.clone());
-        }
-
-        self.dispatch_engine_command(EngineCommand::Load {
-            source: source.clone(),
-        })?;
-        self.set_demux_dispatch_source(source_uri.clone())?;
-        self.send_video_decoder(DecoderControl::SetSource {
-            source_uri: source_uri.clone(),
-        })?;
-        self.send_audio_decoder(DecoderControl::SetSource {
-            source_uri: source_uri.clone(),
-        })?;
-        self.send_subtitle_decoder(DecoderControl::SetSource { source_uri })?;
-        self.flush_video_decoder()?;
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
-        self.flush_audio_sink()?;
-        // Drain frames of the previous source AFTER the decoder flushes and
-        // BEFORE the demuxer is told to load: every stage is idle here, so
-        // nothing new can arrive and the drain cannot race the pipeline. A
-        // drain from the engine's async `Load` handling would do exactly
-        // that — it can run after a fast-following `play` has already fed
-        // new-source frames into the channel.
-        self.drain_decoded_video();
-        self.send_demux(DemuxControl::Load { source })?;
-        Ok(())
+        self.control.load(source)
     }
 
     /// Starts or resumes playback.
     pub fn play(&self) -> Result<()> {
-        self.ended.store(false, Ordering::Release);
-        self.dispatch_engine_command(EngineCommand::Play)?;
-        self.send_demux(DemuxControl::Play)?;
-        Ok(())
+        self.control.play()
     }
 
     /// Pauses playback and stops pending audio output.
     pub fn pause(&self) -> Result<()> {
-        self.dispatch_engine_command(EngineCommand::Pause)?;
-        self.send_demux(DemuxControl::Pause)?;
-        // Stop audible tail: the CPAL stream keeps draining otherwise.
-        self.flush_audio_sink()?;
-        Ok(())
+        self.control.pause()
     }
 
     /// Seeks to `target` (microseconds), clamped into the content timeline,
@@ -726,173 +855,24 @@ impl EngineRuntime {
     /// `resume_playing` is only a hint: a play/pause command issued while
     /// this seek was in flight wins over it.
     pub fn seek(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
-        // Clamp into the content timeline. Sources with a nonzero start
-        // time (MPEG-TS, edit lists) or an audio-only lead-in never produce
-        // video frames before their video stream's first packet, so an
-        // unclamped target used to leave the engine dropping every frame as
-        // "not near the seek target" for the full settle window.
-        let mut target = target;
-        if let Some(info) = self.media_info() {
-            if let Some(start) = info.start_time() {
-                target = target.max(start);
-            }
-            if let Some(video_start) = info.video_start() {
-                target = target.max(video_start);
-            }
-            if let Some(duration) = info.duration().filter(|d| d.as_micros() > 0) {
-                target = target.min(duration);
-            }
-        }
-
-        self.ended.store(false, Ordering::Release);
-        // Validate the state transition before arming anything: a rejected
-        // seek (e.g. from Idle) must not leave the decoders armed with a
-        // seek epoch that later packets can never satisfy.
-        self.dispatch_engine_command(EngineCommand::Seek { target })?;
-        // Arm the decoders first so stale packets already in flight are
-        // dropped as soon as they arrive, then hand the epoch to the
-        // demuxer, which stamps everything it reads from now on with it.
-        let epoch = self.seek_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send_video_decoder(DecoderControl::SetSeekEpoch { epoch })?;
-        self.send_audio_decoder(DecoderControl::SetSeekEpoch { epoch })?;
-        self.send_subtitle_decoder(DecoderControl::SetSeekEpoch { epoch })?;
-        self.send_demux(DemuxControl::Seek { target, epoch })?;
-        // The demuxer holds packets until `ResumeAfterSeek`, so this flush
-        // chain always operates on a quiet pipeline: no post-seek packet can
-        // race the flushes and lose the keyframe the decoders need.
-        let seek_result = self.run_seek_flushes(target, resume_playing);
-        if seek_result.is_err() {
-            // A failed flush must never leave the demuxer holding packets:
-            // from here on that would freeze playback permanently with no
-            // path to recovery. Release the hold so the pipeline keeps
-            // flowing from wherever the demuxer actually is; the epoch
-            // filters drop whatever is stale. Park the engine on a defined
-            // state as well, because the mirror would otherwise be stuck in
-            // `Seeking` and reject every later command.
-            let _ = self.send_demux(DemuxControl::ResumeAfterSeek);
-            let _ = self.dispatch_engine_command(EngineCommand::Pause);
-            let _ = self.send_demux(DemuxControl::Pause);
-            return seek_result;
-        }
-        self.send_demux(DemuxControl::ResumeAfterSeek)?;
-        self.send_event(PlaybackEvent::Seeked { target });
-        Ok(())
+        self.control.seek(target, resume_playing)
     }
 
     /// Switches the quality variant of a loaded adaptive source (HLS master
-    /// playlist). The variant list comes from the last probed
-    /// [`MediaInfo::variants`]; switching reloads the same master with the
-    /// variant's video stream selected and seeks back to the current position,
-    /// reusing the standard load/seek flush chain, so decoders rebuild their
-    /// contexts and no stale frames survive.
-    ///
-    /// Switching to the already-active variant is a no-op. Emits
-    /// [`PlaybackEvent::VariantSwitched`]; the follow-up
-    /// [`PlaybackEvent::SourceInfo`] carries the refreshed
-    /// [`MediaInfo::active_variant`].
+    /// playlist); see [`EngineControl::switch_variant`].
     pub fn switch_variant(&self, index: usize) -> Result<()> {
-        let Some(info) = self.media_info() else {
-            return Err(EngineError::Backend {
-                component: "engine",
-                message: "cannot switch variants: no source is loaded".to_string(),
-            });
-        };
-        let Some(variant) = info.variants.get(index) else {
-            return Err(EngineError::Backend {
-                component: "engine",
-                message: format!(
-                    "cannot switch variants: index {index} is out of range ({} variants)",
-                    info.variants.len()
-                ),
-            });
-        };
-        if info.active_variant == Some(index) {
-            return Ok(());
-        }
-
-        let mut source = self
-            .loaded_source
-            .lock()
-            .map(|slot| {
-                slot.clone().unwrap_or_else(|| MediaSource::new(info.source_uri.clone()))
-            })
-            .unwrap_or_else(|_| MediaSource::new(info.source_uri.clone()));
-        source.uri = info.source_uri.clone();
-        source.stream_selection.video = Some(variant.stream_index);
-
-        let was_playing = self.playback_state() == PlaybackState::Playing;
-        let position = self.position();
-
-        // `load` parks the state machine in `Loading`, from which `Seek` is
-        // rejected; `play` first moves it to `Playing` so the seek below is
-        // valid regardless of whether playback was active. The seek's epoch
-        // filtering drops the brief burst of start-of-stream packets.
-        self.load(source)?;
-        self.play()?;
-        self.send_event(PlaybackEvent::VariantSwitched {
-            from: info.active_variant,
-            to: index,
-        });
-        self.seek(position, was_playing)?;
-        Ok(())
+        self.control.switch_variant(index)
     }
 
-    /// Flushes the downstream pipeline for an armed seek and restores the
-    /// play/pause state. The demuxer is holding packets for the duration.
-    fn run_seek_flushes(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
-        self.flush_demux_dispatch()?;
-        self.flush_video_decoder()?;
-        // Drain the decoded-video channel now that the decoder contexts are
-        // flushed: frames decoded from pre-seek packets that were already
-        // queued ahead of the flush would otherwise reach the engine after
-        // the seek, pass the settle filter (they sit at or past the target),
-        // and park pacing for the whole clock gap they span — freezing the
-        // picture on every backward scrub (and starving audio through demux
-        // backpressure) until a forward seek recovers. Nothing new can arrive
-        // while this drain runs: the demuxer is holding packets and the
-        // engine is parked in `Seeking`, which is why `load`'s drain cannot
-        // be reused verbatim — it relies on the same idle-pipeline argument.
-        self.drain_decoded_video();
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
-        self.flush_audio_sink()?;
-        // Re-assert the anchor now that every stale audio sample is gone:
-        // until the ring flush reached the callback, it kept re-anchoring
-        // the clock from pre-seek audio, which would leave the clock at the
-        // old position (backward seeks then classify every new frame as
-        // late and the picture freezes).
-        self.clock.seek(target);
-        // Restore the play/pause state before releasing the demuxer hold, so
-        // post-seek packets are only emitted once the engine state is final.
-        // A play/pause command issued while this seek was in flight wins
-        // over the caller's hint.
-        let resume = match self.playback_state() {
-            PlaybackState::Playing => true,
-            PlaybackState::Paused => false,
-            _ => resume_playing,
-        };
-        if resume {
-            self.dispatch_engine_command(EngineCommand::Play)?;
-            self.send_demux(DemuxControl::Play)?;
-        } else {
-            self.dispatch_engine_command(EngineCommand::Pause)?;
-            self.send_demux(DemuxControl::Pause)?;
-        }
-        Ok(())
+    /// Applies a new per-kind stream selection to the loaded source
+    /// mid-playback; see [`EngineControl::switch_streams`].
+    pub fn switch_streams(&self, selection: StreamSelection) -> Result<()> {
+        self.control.switch_streams(selection)
     }
 
     /// Stops playback, rewinds to the start, and flushes the pipeline.
     pub fn stop(&self) -> Result<()> {
-        self.dispatch_engine_command(EngineCommand::Stop)?;
-        self.send_demux(DemuxControl::Stop)?;
-        self.flush_demux_dispatch()?;
-        self.flush_video_decoder()?;
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
-        self.flush_audio_sink()?;
-        // Same stale-audio re-anchor hazard as in `seek`.
-        self.clock.seek(MediaTime::ZERO);
-        Ok(())
+        self.control.stop()
     }
 
     /// Shuts down every worker and joins the threads. Idempotent.
@@ -901,12 +881,14 @@ impl EngineRuntime {
             return Ok(());
         }
 
-        // Drop the receiver clones used for `pipeline_stats()`. They keep the
-        // bounded channels "connected", so a worker blocked on a full channel
-        // would otherwise never observe the disconnect and never unwind.
-        self.queue_receivers.take();
-
-        let _ = self.send_engine(EngineCommand::Shutdown);
+        // Stop the adaptive-bitrate supervisor first: it executes switches
+        // through the shared control state, and a switch caught mid-flight
+        // still needs every pipeline worker alive to answer its flush chain.
+        // The explicit shutdown message plus dropping the sender (its
+        // disconnect fallback) both stop the supervisor.
+        if let Some(abr_tx) = self.abr_control_tx.take() {
+            let _ = abr_tx.send(AbrControl::Shutdown);
+        }
 
         let Some(worker_handles) = self.worker_handles.take() else {
             return Ok(());
@@ -914,16 +896,44 @@ impl EngineRuntime {
 
         let mut first_error = None;
 
+        // Join the supervisor while every pipeline worker is still running,
+        // so a switch it is executing can complete (or time out) normally.
+        if let Some(abr) = worker_handles.abr {
+            collect_join("abr-worker", abr.join(), &mut first_error);
+        }
+
+        // Drop the receiver clones used for `pipeline_stats()` and the load
+        // drain. They keep the bounded channels "connected", so a worker
+        // blocked on a full channel would otherwise never observe the
+        // disconnect and never unwind.
+        self.queue_receivers.take();
+        if let Ok(mut drain) = self.control.decoded_video_drain.lock() {
+            *drain = None;
+        }
+
+        let _ = self.control.send_engine(EngineCommand::Shutdown);
+
         // Signal every worker before joining any of them. This lets a worker
         // parked on a full channel unwind (its consumer exits and drops the
         // receiver) instead of deadlocking shutdown.
-        let _ = self.send_renderer(RendererControl::Shutdown);
-        let _ = self.send_audio_sink(AudioSinkControl::Shutdown);
-        let _ = self.send_video_decoder(DecoderControl::Shutdown);
-        let _ = self.send_audio_decoder(DecoderControl::Shutdown);
-        let _ = self.send_subtitle_decoder(DecoderControl::Shutdown);
-        let _ = self.shutdown_demux_dispatch();
-        let _ = self.send_demux(DemuxControl::Shutdown);
+        let _ = self
+            .control
+            .send_renderer(RendererControl::Shutdown);
+        let _ = self.control.send_audio_sink(AudioSinkControl::Shutdown);
+        let _ = self
+            .control
+            .send_video_decoder(DecoderControl::Shutdown);
+        let _ = self
+            .control
+            .send_audio_decoder(DecoderControl::Shutdown);
+        let _ = self
+            .control
+            .send_subtitle_decoder(DecoderControl::Shutdown);
+        let _ = self
+            .control
+            .send_subtitle_scheduler(SchedulerControl::Shutdown);
+        let _ = self.control.shutdown_demux_dispatch();
+        let _ = self.control.send_demux(DemuxControl::Shutdown);
 
         collect_join(
             "engine-worker",
@@ -957,6 +967,11 @@ impl EngineRuntime {
             &mut first_error,
         );
         collect_join(
+            "subtitle-scheduler-worker",
+            worker_handles.subtitle_scheduler.join(),
+            &mut first_error,
+        );
+        collect_join(
             "demux-dispatch-worker",
             worker_handles.demux_dispatch.join(),
             &mut first_error,
@@ -972,6 +987,66 @@ impl EngineRuntime {
         }
 
         Ok(())
+    }
+}
+
+/// Upper bound for a blocking flush round-trip issued from the caller's
+/// thread (the winit event loop in the windowed player). Workers answer
+/// promptly now that they supervise their control channels while backpressure
+/// would otherwise park them; the timeout only converts a genuinely wedged
+/// pipeline into a failed command instead of a frozen event loop.
+const FLUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_flush_reply(reply_rx: Receiver<Result<()>>, channel: &'static str) -> Result<()> {
+    match reply_rx.recv_timeout(FLUSH_REPLY_TIMEOUT) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(EngineError::Backend {
+            component: "engine-runtime",
+            message: format!("timed out waiting for {channel} flush reply"),
+        }),
+        Err(RecvTimeoutError::Disconnected) => Err(EngineError::ChannelDisconnected { channel }),
+    }
+}
+
+impl Drop for EngineRuntime {
+    fn drop(&mut self) {
+        if self.worker_handles.is_some() {
+            if let Err(err) = self.shutdown() {
+                eprintln!("engine runtime shutdown in Drop failed: {err}");
+            }
+        }
+    }
+}
+
+impl EngineControl {
+    /// Latest probed metadata for the loaded source, if any.
+    fn media_info(&self) -> Option<MediaInfo> {
+        match self.media_info.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Mirrored playback state, updated on every successful command.
+    fn playback_state(&self) -> PlaybackState {
+        match self.playback_state.lock() {
+            Ok(state) => *state,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Removes decoded frames of a previous source after a load's decoder
+    /// flushes. Uses a dedicated receiver clone: crossbeam receivers share
+    /// one channel, so this drains exactly what the engine would consume.
+    fn drain_decoded_video(&self) {
+        let drain = match self.decoded_video_drain.lock() {
+            Ok(drain) => drain,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(receiver) = drain.as_ref() else {
+            return;
+        };
+        while receiver.try_recv().is_ok() {}
     }
 
     fn send_engine(&self, command: EngineCommand) -> Result<()> {
@@ -1072,6 +1147,14 @@ impl EngineRuntime {
         })
     }
 
+    fn send_subtitle_scheduler(&self, command: SchedulerControl) -> Result<()> {
+        self.subtitle_scheduler_control_tx
+            .send(command)
+            .map_err(|_| EngineError::ChannelDisconnected {
+                channel: "subtitle scheduler control channel",
+            })
+    }
+
     fn send_audio_sink(&self, command: AudioSinkControl) -> Result<()> {
         self.audio_sink_control_tx
             .send(command)
@@ -1111,32 +1194,519 @@ impl EngineRuntime {
                 channel: "renderer control channel",
             })
     }
-}
 
-/// Upper bound for a blocking flush round-trip issued from the caller's
-/// thread (the winit event loop in the windowed player). Workers answer
-/// promptly now that they supervise their control channels while backpressure
-/// would otherwise park them; the timeout only converts a genuinely wedged
-/// pipeline into a failed command instead of a frozen event loop.
-const FLUSH_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Loads a source. Returns immediately; open failures arrive as
+    /// [PlaybackEvent::LoadFailed] and metadata as [PlaybackEvent::SourceInfo].
+    fn load(&self, source: MediaSource) -> Result<()> {
+        let source_uri: Arc<str> = Arc::from(source.uri.as_str());
+        self.ended.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.loaded_source.lock() {
+            *slot = Some(source.clone());
+        }
 
-fn wait_for_flush_reply(reply_rx: Receiver<Result<()>>, channel: &'static str) -> Result<()> {
-    match reply_rx.recv_timeout(FLUSH_REPLY_TIMEOUT) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(EngineError::Backend {
-            component: "engine-runtime",
-            message: format!("timed out waiting for {channel} flush reply"),
-        }),
-        Err(RecvTimeoutError::Disconnected) => Err(EngineError::ChannelDisconnected { channel }),
+        self.dispatch_engine_command(EngineCommand::Load {
+            source: source.clone(),
+        })?;
+        self.set_demux_dispatch_source(source_uri.clone())?;
+        self.send_video_decoder(DecoderControl::SetSource {
+            source_uri: source_uri.clone(),
+        })?;
+        self.send_audio_decoder(DecoderControl::SetSource {
+            source_uri: source_uri.clone(),
+        })?;
+        self.send_subtitle_decoder(DecoderControl::SetSource { source_uri: source_uri.clone() })?;
+        // The scheduler only accepts cues tagged with the current source, so
+        // cues still in flight from the previous source are dropped by the
+        // scheduler itself rather than racing this reset.
+        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri })?;
+        self.flush_video_decoder()?;
+        self.flush_audio_decoder()?;
+        self.flush_subtitle_decoder()?;
+        self.flush_audio_sink()?;
+        // Drain frames of the previous source AFTER the decoder flushes and
+        // BEFORE the demuxer is told to load: every stage is idle here, so
+        // nothing new can arrive and the drain cannot race the pipeline. A
+        // drain from the engine's async `Load` handling would do exactly
+        // that — it can run after a fast-following `play` has already fed
+        // new-source frames into the channel.
+        self.drain_decoded_video();
+        self.send_demux(DemuxControl::Load { source })?;
+        Ok(())
+    }
+
+    /// Starts or resumes playback.
+    fn play(&self) -> Result<()> {
+        self.ended.store(false, Ordering::Release);
+        self.dispatch_engine_command(EngineCommand::Play)?;
+        self.send_demux(DemuxControl::Play)?;
+        Ok(())
+    }
+
+    /// Pauses playback and stops pending audio output.
+    fn pause(&self) -> Result<()> {
+        self.dispatch_engine_command(EngineCommand::Pause)?;
+        self.send_demux(DemuxControl::Pause)?;
+        // Stop audible tail: the CPAL stream keeps draining otherwise.
+        self.flush_audio_sink()?;
+        Ok(())
+    }
+
+    /// Seeks to `target` (microseconds), clamped into the content timeline,
+    /// and restores the playing/paused state afterwards.
+    ///
+    /// `resume_playing` is only a hint: a play/pause command issued while
+    /// this seek was in flight wins over it.
+    fn seek(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
+        // Clamp into the content timeline. Sources with a nonzero start
+        // time (MPEG-TS, edit lists) or an audio-only lead-in never produce
+        // video frames before their video stream's first packet, so an
+        // unclamped target used to leave the engine dropping every frame as
+        // "not near the seek target" for the full settle window.
+        let mut target = target;
+        if let Some(info) = self.media_info() {
+            if let Some(start) = info.start_time() {
+                target = target.max(start);
+            }
+            if let Some(video_start) = info.video_start() {
+                target = target.max(video_start);
+            }
+            if let Some(duration) = info.duration().filter(|d| d.as_micros() > 0) {
+                target = target.min(duration);
+            }
+        }
+
+        self.ended.store(false, Ordering::Release);
+        // Validate the state transition before arming anything: a rejected
+        // seek (e.g. from Idle) must not leave the decoders armed with a
+        // seek epoch that later packets can never satisfy.
+        self.dispatch_engine_command(EngineCommand::Seek { target })?;
+        // Arm the decoders first so stale packets already in flight are
+        // dropped as soon as they arrive, then hand the epoch to the
+        // demuxer, which stamps everything it reads from now on with it.
+        let epoch = self.seek_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send_video_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_audio_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_subtitle_decoder(DecoderControl::SetSeekEpoch { epoch })?;
+        self.send_demux(DemuxControl::Seek { target, epoch })?;
+        // The demuxer holds packets until `ResumeAfterSeek`, so this flush
+        // chain always operates on a quiet pipeline: no post-seek packet can
+        // race the flushes and lose the keyframe the decoders need.
+        let seek_result = self.run_seek_flushes(target, resume_playing);
+        if seek_result.is_err() {
+            // A failed flush must never leave the demuxer holding packets:
+            // from here on that would freeze playback permanently with no
+            // path to recovery. Release the hold so the pipeline keeps
+            // flowing from wherever the demuxer actually is; the epoch
+            // filters drop whatever is stale. Park the engine on a defined
+            // state as well, because the mirror would otherwise be stuck in
+            // `Seeking` and reject every later command.
+            let _ = self.send_demux(DemuxControl::ResumeAfterSeek);
+            let _ = self.dispatch_engine_command(EngineCommand::Pause);
+            let _ = self.send_demux(DemuxControl::Pause);
+            return seek_result;
+        }
+        self.send_demux(DemuxControl::ResumeAfterSeek)?;
+        self.send_event(PlaybackEvent::Seeked { target });
+        Ok(())
+    }
+
+    /// Switches the quality variant of a loaded adaptive source (HLS master
+    /// playlist). The variant list comes from the last probed
+    /// [`MediaInfo::variants`]; switching reloads the same master with the
+    /// variant's video stream selected and seeks back to the current position,
+    /// reusing the standard load/seek flush chain, so decoders rebuild their
+    /// contexts and no stale frames survive.
+    ///
+    /// Switching to the already-active variant is a no-op. Emits
+    /// [`PlaybackEvent::VariantSwitched`]; the follow-up
+    /// [`PlaybackEvent::SourceInfo`] carries the refreshed
+    /// [`MediaInfo::active_variant`].
+    fn switch_variant(&self, index: usize) -> Result<()> {
+        let Some(info) = self.media_info() else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: "cannot switch variants: no source is loaded".to_string(),
+            });
+        };
+        let Some(variant) = info.variants.get(index) else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: format!(
+                    "cannot switch variants: index {index} is out of range ({} variants)",
+                    info.variants.len()
+                ),
+            });
+        };
+        if info.active_variant == Some(index) {
+            return Ok(());
+        }
+
+        let mut source = self
+            .loaded_source
+            .lock()
+            .map(|slot| {
+                slot.clone().unwrap_or_else(|| MediaSource::new(info.source_uri.clone()))
+            })
+            .unwrap_or_else(|_| MediaSource::new(info.source_uri.clone()));
+        source.uri = info.source_uri.clone();
+        source.stream_selection.video = Some(variant.stream_index);
+
+        let was_playing = self.playback_state() == PlaybackState::Playing;
+        let position = self.clock.current_pts();
+
+        // `load` parks the state machine in `Loading`, from which `Seek` is
+        // rejected; `play` first moves it to `Playing` so the seek below is
+        // valid regardless of whether playback was active. The seek's epoch
+        // filtering drops the brief burst of start-of-stream packets.
+        self.load(source)?;
+        self.play()?;
+        self.send_event(PlaybackEvent::VariantSwitched {
+            from: info.active_variant,
+            to: index,
+        });
+        self.seek(position, was_playing)?;
+        Ok(())
+    }
+
+    /// Applies a new per-kind stream selection to the loaded source
+    /// mid-playback, preserving position and play/pause state — the same
+    /// reload + seek flush chain as [`Self::switch_variant`], so decoders
+    /// rebuild their contexts and no stale frames survive.
+    ///
+    /// Merge semantics: kinds left at `None` in `selection` keep their
+    /// current selection. To reset a kind to the demuxer default (first
+    /// stream of that kind), pass its first container index from
+    /// [`MediaInfo::streams`] explicitly. Explicitly requested indices are
+    /// validated against the probed stream list so a typo cannot silently
+    /// fall back to the default mid-playback.
+    ///
+    /// A request that changes nothing is a no-op. Emits
+    /// [`PlaybackEvent::TracksSwitched`]; the follow-up
+    /// [`PlaybackEvent::SourceInfo`] reflects the reloaded source.
+    fn switch_streams(&self, selection: StreamSelection) -> Result<()> {
+        let Some(info) = self.media_info() else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: "cannot switch tracks: no source is loaded".to_string(),
+            });
+        };
+
+        let current = self
+            .loaded_source
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|_| None);
+        let Some(current) = current else {
+            return Err(EngineError::Backend {
+                component: "engine",
+                message: "cannot switch tracks: no source is loaded".to_string(),
+            });
+        };
+
+        // Explicitly requested indices must name real streams; kept kinds
+        // were already accepted at load and are not re-validated.
+        for (requested, kind) in [
+            (selection.video, StreamKind::Video),
+            (selection.audio, StreamKind::Audio),
+            (selection.subtitle, StreamKind::Subtitle),
+        ] {
+            let Some(index) = requested else {
+                continue;
+            };
+            let exists = info
+                .streams
+                .iter()
+                .any(|stream| stream.stream_index == index && stream.kind == kind);
+            if !exists {
+                return Err(EngineError::Backend {
+                    component: "engine",
+                    message: format!(
+                        "cannot switch tracks: the loaded source has no {kind:?} stream with index {index}"
+                    ),
+                });
+            }
+        }
+
+        let mut merged = current.stream_selection;
+        if selection.video.is_some() {
+            merged.video = selection.video;
+        }
+        if selection.audio.is_some() {
+            merged.audio = selection.audio;
+        }
+        if selection.subtitle.is_some() {
+            merged.subtitle = selection.subtitle;
+        }
+
+        if merged == current.stream_selection {
+            return Ok(());
+        }
+
+        let mut source = current.clone();
+        source.uri = info.source_uri.clone();
+        source.stream_selection = merged;
+
+        let was_playing = self.playback_state() == PlaybackState::Playing;
+        let position = self.clock.current_pts();
+
+        // Same reasoning as `switch_variant`: `play` first moves the state
+        // machine out of `Loading` so the seek below is valid regardless of
+        // whether playback was active, and the seek's epoch filtering drops
+        // the brief burst of start-of-stream packets.
+        self.load(source)?;
+        self.play()?;
+        self.send_event(PlaybackEvent::TracksSwitched {
+            from: current.stream_selection,
+            to: merged,
+        });
+        self.seek(position, was_playing)?;
+        Ok(())
+    }
+
+    /// Flushes the downstream pipeline for an armed seek and restores the
+    /// play/pause state. The demuxer is holding packets for the duration.
+    fn run_seek_flushes(&self, target: MediaTime, resume_playing: bool) -> Result<()> {
+        self.flush_demux_dispatch()?;
+        self.flush_video_decoder()?;
+        // Drain the decoded-video channel now that the decoder contexts are
+        // flushed: frames decoded from pre-seek packets that were already
+        // queued ahead of the flush would otherwise reach the engine after
+        // the seek, pass the settle filter (they sit at or past the target),
+        // and park pacing for the whole clock gap they span — freezing the
+        // picture on every backward scrub (and starving audio through demux
+        // backpressure) until a forward seek recovers. Nothing new can arrive
+        // while this drain runs: the demuxer is holding packets and the
+        // engine is parked in `Seeking`, which is why `load`'s drain cannot
+        // be reused verbatim — it relies on the same idle-pipeline argument.
+        self.drain_decoded_video();
+        self.flush_audio_decoder()?;
+        self.flush_subtitle_decoder()?;
+        self.flush_audio_sink()?;
+        // Re-assert the anchor now that every stale audio sample is gone:
+        // until the ring flush reached the callback, it kept re-anchoring
+        // the clock from pre-seek audio, which would leave the clock at the
+        // old position (backward seeks then classify every new frame as
+        // late and the picture freezes).
+        self.clock.seek(target);
+        // Re-derive the subtitle display state for the new position before
+        // post-seek packets resume flowing.
+        let _ = self.send_subtitle_scheduler(SchedulerControl::Seek {
+            position_micros: target.as_micros(),
+        });
+        // Restore the play/pause state before releasing the demuxer hold, so
+        // post-seek packets are only emitted once the engine state is final.
+        // A play/pause command issued while this seek was in flight wins
+        // over the caller's hint.
+        let resume = match self.playback_state() {
+            PlaybackState::Playing => true,
+            PlaybackState::Paused => false,
+            _ => resume_playing,
+        };
+        if resume {
+            self.dispatch_engine_command(EngineCommand::Play)?;
+            self.send_demux(DemuxControl::Play)?;
+        } else {
+            self.dispatch_engine_command(EngineCommand::Pause)?;
+            self.send_demux(DemuxControl::Pause)?;
+        }
+        Ok(())
+    }
+
+    /// Stops playback, rewinds to the start, and flushes the pipeline.
+    fn stop(&self) -> Result<()> {
+        self.dispatch_engine_command(EngineCommand::Stop)?;
+        self.send_demux(DemuxControl::Stop)?;
+        self.flush_demux_dispatch()?;
+        self.flush_video_decoder()?;
+        self.flush_audio_decoder()?;
+        self.flush_subtitle_decoder()?;
+        self.flush_audio_sink()?;
+        // Same stale-audio re-anchor hazard as in `seek`.
+        self.clock.seek(MediaTime::ZERO);
+        let _ = self.send_subtitle_scheduler(SchedulerControl::Seek {
+            position_micros: 0,
+        });
+        Ok(())
     }
 }
 
-impl Drop for EngineRuntime {
-    fn drop(&mut self) {
-        if self.worker_handles.is_some() {
-            if let Err(err) = self.shutdown() {
-                eprintln!("engine runtime shutdown in Drop failed: {err}");
+/// One policy tick of the bitrate-ladder decision: stay, or switch to the
+/// given [`MediaInfo::variants`] index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbrDecision {
+    Hold,
+    Switch(usize),
+}
+
+/// Pure bitrate-ladder decision for one sampling tick.
+///
+/// `variants` is [`MediaInfo::variants`] and `active` its index. Variants
+/// without an advertised `bandwidth_bps` are never chosen; when the active
+/// variant itself lacks bandwidth only up-switches can fire (they only
+/// consult candidates).
+fn abr_decision(
+    variants: &[VariantInfo],
+    active: usize,
+    throughput_bps: f64,
+    down_threshold: f64,
+    down_headroom: f64,
+    up_threshold: f64,
+) -> AbrDecision {
+    // Defensive clamps keep a misconfigured policy from thrashing.
+    let throughput_bps = throughput_bps.max(0.0);
+    let down_threshold = down_threshold.max(0.01);
+    let down_headroom = down_headroom.max(0.01);
+    let up_threshold = up_threshold.max(1.0);
+
+    let active_bw = variants.get(active).and_then(|variant| variant.bandwidth_bps);
+
+    // Down: starved against the active variant's advertised bandwidth. Pick
+    // the highest variant that still fits inside the measured throughput
+    // with margin.
+    if let Some(active_bw) = active_bw {
+        if throughput_bps < active_bw as f64 * down_threshold {
+            let target = variants
+                .iter()
+                .enumerate()
+                .filter(|(index, variant)| {
+                    *index != active
+                        && variant
+                            .bandwidth_bps
+                            .is_some_and(|bw| bw as f64 <= throughput_bps * down_headroom)
+                })
+                .max_by_key(|(_, variant)| variant.bandwidth_bps.unwrap_or(0));
+
+            if let Some((index, variant)) = target {
+                if variant.bandwidth_bps.unwrap_or(0) < active_bw {
+                    return AbrDecision::Switch(index);
+                }
             }
+            return AbrDecision::Hold;
+        }
+    }
+
+    // Up: the highest variant the measured throughput can cover with the
+    // required headroom. Never moves down (that is the starvation path).
+    let target = variants
+        .iter()
+        .enumerate()
+        .filter(|(index, variant)| {
+            *index != active
+                && variant
+                    .bandwidth_bps
+                    .is_some_and(|bw| bw as f64 * up_threshold <= throughput_bps)
+        })
+        .max_by_key(|(_, variant)| variant.bandwidth_bps.unwrap_or(0));
+
+    match target {
+        Some((index, variant))
+            if variant.bandwidth_bps.unwrap_or(0) > active_bw.unwrap_or(0) =>
+        {
+            AbrDecision::Switch(index)
+        }
+        _ => AbrDecision::Hold,
+    }
+}
+
+/// Supervisor state for the adaptive-bitrate worker.
+struct AbrSupervisor {
+    last_switch: Option<Instant>,
+    upscale_since: Option<Instant>,
+}
+
+impl AbrSupervisor {
+    fn new() -> Self {
+        Self {
+            last_switch: None,
+            upscale_since: None,
+        }
+    }
+
+    /// Evaluates one sampling tick; `Some(variant_index)` requests a switch.
+    fn evaluate(
+        &mut self,
+        control: &EngineControl,
+        config: &AdaptiveBitrateConfig,
+    ) -> Option<usize> {
+        // Only act on live playback: while paused the throughput estimate
+        // is frozen, and seeking/loading transitions reroute the pipeline.
+        if control.playback_state() != PlaybackState::Playing {
+            self.upscale_since = None;
+            return None;
+        }
+        if control.ended.load(Ordering::Acquire) {
+            self.upscale_since = None;
+            return None;
+        }
+
+        let info = control.media_info()?;
+        if info.variants.len() < 2 {
+            return None;
+        }
+        let active = info.active_variant?;
+        let rate_bytes_per_second = control.source_throughput.rate_bytes_per_second()?;
+        let throughput_bps = rate_bytes_per_second * 8.0;
+
+        match abr_decision(
+            &info.variants,
+            active,
+            throughput_bps,
+            config.down_threshold,
+            config.down_headroom,
+            config.up_threshold,
+        ) {
+            AbrDecision::Hold => {
+                self.upscale_since = None;
+                None
+            }
+            AbrDecision::Switch(target) => {
+                // Up-switches require sustained headroom; down-switches fire
+                // immediately. Both are gated by the switch cooldown.
+                let is_up = info.variants[target].bandwidth_bps.unwrap_or(0)
+                    > info.variants[active].bandwidth_bps.unwrap_or(0);
+                if is_up {
+                    let since = *self.upscale_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() < config.upscale_hold {
+                        return None;
+                    }
+                }
+                if let Some(last) = self.last_switch {
+                    if last.elapsed() < config.switch_cooldown {
+                        return None;
+                    }
+                }
+
+                self.last_switch = Some(Instant::now());
+                self.upscale_since = None;
+                Some(target)
+            }
+        }
+    }
+}
+
+/// Adaptive-bitrate supervisor: samples source throughput and moves between
+/// quality variants via the shared [`EngineControl`]. Exits on
+/// [`AbrControl::Shutdown`] or when the control channel disconnects.
+fn run_adaptive_bitrate_worker(
+    control: Arc<EngineControl>,
+    config: AdaptiveBitrateConfig,
+    control_rx: Receiver<AbrControl>,
+) -> Result<()> {
+    let mut supervisor = AbrSupervisor::new();
+    loop {
+        match control_rx.recv_timeout(config.sample_interval) {
+            Ok(AbrControl::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let Some(target) = supervisor.evaluate(&control, &config) else {
+            continue;
+        };
+
+        // A failed switch (e.g. racing a user stop or shutdown) is
+        // transient; the cooldown set in `evaluate` spaces out retries.
+        if let Err(err) = control.switch_variant(target) {
+            eprintln!("adaptive bitrate: switch to variant {target} failed: {err}");
         }
     }
 }
@@ -1383,14 +1953,17 @@ mod tests {
             NoopAudioDecoder, NoopSubtitleDecoder, NoopVideoDecoder, VideoDecoderWorker,
             VideoPlane, VideoPlanes,
         },
-        demuxer::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, NoopDemuxer},
+        demuxer::{
+            DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, NoopDemuxer, StreamSelection,
+        },
         error::{EngineError, Result},
-        events::{EventSink, PlaybackEvent},
+        events::{EventSink, MediaInfo, PlaybackEvent, StreamInfo, VariantInfo},
         renderer::{NullRenderer, RenderFrame, VideoRenderer},
     };
 
     use super::{
-        EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig, ThroughputEstimator,
+        AbrDecision, EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig,
+        ThroughputEstimator, abr_decision,
     };
 
     #[derive(Debug, Default)]
@@ -2300,6 +2873,375 @@ mod tests {
         // estimate rather than replacing it outright.
         let blended = 0.0 * 0.7 + 1000.0 * 0.3;
         assert!((estimator.rate().expect("recovered rate") - blended).abs() < 1e-9);
+    }
+
+    /// Probe demuxer that publishes a probed stream listing on every load
+    /// (the plain `ProbeDemuxer` emits no `SourceInfo`), then routes one
+    /// video and one audio packet per `Play`, mirroring `ProbeDemuxer`.
+    ///
+    /// Simulated listing: video 0, audio 1, audio 2, subtitle 3.
+    #[derive(Debug, Default)]
+    struct ListingDemuxer;
+
+    impl DemuxerWorker for ListingDemuxer {
+        fn run(
+            self: Box<Self>,
+            control_rx: Receiver<DemuxControl>,
+            packet_tx: Sender<DemuxedPacket>,
+            event_sink: EventSink,
+        ) -> Result<()> {
+            let _ = self;
+            let mut current_source: Option<Arc<str>> = None;
+
+            loop {
+                match control_rx.recv() {
+                    Ok(DemuxControl::Load { source }) => {
+                        event_sink.send(PlaybackEvent::SourceInfo(MediaInfo {
+                            source_uri: source.uri.clone(),
+                            duration_micros: None,
+                            start_time_micros: None,
+                            video_start_micros: None,
+                            video: None,
+                            audio: None,
+                            streams: vec![
+                                StreamInfo {
+                                    stream_index: 0,
+                                    kind: StreamKind::Video,
+                                    codec: None,
+                                    language: None,
+                                    title: None,
+                                },
+                                StreamInfo {
+                                    stream_index: 1,
+                                    kind: StreamKind::Audio,
+                                    codec: None,
+                                    language: None,
+                                    title: None,
+                                },
+                                StreamInfo {
+                                    stream_index: 2,
+                                    kind: StreamKind::Audio,
+                                    codec: None,
+                                    language: None,
+                                    title: None,
+                                },
+                                StreamInfo {
+                                    stream_index: 3,
+                                    kind: StreamKind::Subtitle,
+                                    codec: None,
+                                    language: None,
+                                    title: None,
+                                },
+                            ],
+                            variants: Vec::new(),
+                            active_variant: None,
+                        }));
+                        current_source = Some(Arc::from(source.uri.as_str()));
+                    }
+                    Ok(DemuxControl::Play) => {
+                        let Some(source_uri) = current_source.clone() else {
+                            continue;
+                        };
+                        let video_packet = DemuxedPacket {
+                            base: crate::core::Base::new(),
+                            source_uri: source_uri.clone(),
+                            stream_kind: StreamKind::Video,
+                            stream_index: 0,
+                            pts: Some(MediaTime::ZERO),
+                            dts: Some(MediaTime::ZERO),
+                            duration: Some(Duration::from_millis(33)),
+                            payload: vec![0_u8; 64],
+                            seek_epoch: 0,
+                        };
+                        packet_tx.send(video_packet).map_err(|_| {
+                            EngineError::ChannelDisconnected {
+                                channel: "demux -> decoder video packet channel",
+                            }
+                        })?;
+                        let audio_packet = DemuxedPacket {
+                            base: crate::core::Base::new(),
+                            source_uri,
+                            stream_kind: StreamKind::Audio,
+                            stream_index: 1,
+                            pts: Some(MediaTime::ZERO),
+                            dts: Some(MediaTime::ZERO),
+                            duration: Some(Duration::from_millis(10)),
+                            payload: vec![0_u8; 64],
+                            seek_epoch: 0,
+                        };
+                        packet_tx.send(audio_packet).map_err(|_| {
+                            EngineError::ChannelDisconnected {
+                                channel: "demux -> decoder audio packet channel",
+                            }
+                        })?;
+                    }
+                    Ok(DemuxControl::Shutdown) => return Ok(()),
+                    Ok(_) => {}
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    }
+
+    fn spawn_listing_runtime() -> (EngineRuntime, Receiver<MediaTime>) {
+        let clock = Arc::new(MasterClock::new(
+            MediaTime::ZERO,
+            // Wide pacing tolerances: these tests verify control plumbing,
+            // not pacing; narrow thresholds are timing flakes under
+            // test-runner load.
+            ClockConfig {
+                early_present_threshold: Duration::from_secs(60),
+                drop_late_threshold: Duration::from_secs(60),
+            },
+        ));
+        // Unbounded signal channels: the probes receive several frames across
+        // load/switch cycles and nothing drains them.
+        let (rendered_tx, _rendered_rx) = crossbeam_channel::unbounded();
+        let (played_tx, played_rx) = crossbeam_channel::unbounded();
+
+        let backends = PipelineBackends {
+            demuxer: Box::new(ListingDemuxer),
+            video_decoder: Box::new(ProbeVideoDecoder),
+            audio_decoder: Box::new(ProbeAudioDecoder),
+            subtitle_decoder: Box::new(NoopSubtitleDecoder),
+            audio_sink: Box::new(ProbeAudioSink { played_tx }),
+            renderer: Box::new(ProbeRenderer { rendered_tx }),
+        };
+
+        let runtime = EngineRuntime::spawn(
+            clock,
+            backends,
+            RuntimeConfig {
+                engine_tick_wait: Duration::from_millis(2),
+                renderer_idle_wait: Duration::from_millis(2),
+                audio_sink_idle_wait: Duration::from_millis(2),
+                ..RuntimeConfig::default()
+            },
+        )
+        .expect("runtime should spawn");
+
+        (runtime, played_rx)
+    }
+
+    fn wait_for_source_info(
+        events: &Receiver<PlaybackEvent>,
+        timeout: Duration,
+    ) -> MediaInfo {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(remaining.max(Duration::from_millis(1))) {
+                Ok(PlaybackEvent::SourceInfo(info)) => return info,
+                Ok(_) => {}
+                Err(_) => panic!("SourceInfo should arrive before the deadline"),
+            }
+        }
+    }
+
+    #[test]
+    fn switch_streams_applies_selection_mid_playback() {
+        let (mut runtime, _played_rx) = spawn_listing_runtime();
+        let events = runtime.subscribe();
+
+        let initial = StreamSelection {
+            audio: Some(1),
+            ..StreamSelection::default()
+        };
+        runtime
+            .load(MediaSource::new("memory://sample").with_stream_selection(initial))
+            .expect("load command should succeed");
+        runtime.play().expect("play command should succeed");
+
+        // Track switches validate against the probed stream listing, which
+        // arrives asynchronously with the demuxer's SourceInfo.
+        wait_for_source_info(&events, Duration::from_secs(3));
+
+        assert_eq!(runtime.stream_selection(), Some(initial));
+
+        runtime
+            .switch_streams(StreamSelection {
+                audio: Some(2),
+                ..StreamSelection::default()
+            })
+            .expect("audio switch should succeed");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let switched = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(remaining.max(Duration::from_millis(1))) {
+                Ok(PlaybackEvent::TracksSwitched { from, to }) => break (from, to),
+                Ok(_) => {}
+                Err(_) => panic!("TracksSwitched event should arrive"),
+            }
+        };
+        assert_eq!(switched.0, initial, "from carries the previous selection");
+        assert_eq!(
+            switched.1,
+            StreamSelection {
+                audio: Some(2),
+                ..StreamSelection::default()
+            },
+            "to carries the merged selection"
+        );
+        assert_eq!(
+            runtime.stream_selection(),
+            Some(StreamSelection {
+                audio: Some(2),
+                ..StreamSelection::default()
+            })
+        );
+
+        // The switch re-ran the load flush chain; the pipeline keeps
+        // producing frames for the reloaded source.
+        wait_for_source_info(&events, Duration::from_secs(3));
+
+        runtime.shutdown().expect("runtime should shut down cleanly");
+    }
+
+    #[test]
+    fn switch_streams_noop_and_validation() {
+        let (mut runtime, _played_rx) = spawn_listing_runtime();
+        let events = runtime.subscribe();
+
+        // No source loaded yet.
+        assert!(
+            runtime.switch_streams(StreamSelection::default()).is_err(),
+            "switching tracks without a loaded source should fail"
+        );
+
+        runtime
+            .load(MediaSource::new("memory://sample"))
+            .expect("load command should succeed");
+        wait_for_source_info(&events, Duration::from_secs(3));
+
+        // A request that changes nothing is a no-op.
+        runtime
+            .switch_streams(StreamSelection::default())
+            .expect("a no-op switch should succeed");
+        assert_eq!(runtime.stream_selection(), Some(StreamSelection::default()));
+
+        // A valid kind/index pair is applied.
+        runtime
+            .switch_streams(StreamSelection {
+                subtitle: Some(3),
+                ..StreamSelection::default()
+            })
+            .expect("subtitle switch should succeed");
+
+        // Unknown indices and wrong kinds are rejected.
+        let err = runtime
+            .switch_streams(StreamSelection {
+                audio: Some(9),
+                ..StreamSelection::default()
+            })
+            .expect_err("unknown stream index should be rejected");
+        assert!(
+            err.to_string().contains("index 9"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            runtime
+                .switch_streams(StreamSelection {
+                    audio: Some(3),
+                    ..StreamSelection::default()
+                })
+                .is_err(),
+            "an index of the wrong kind should be rejected"
+        );
+
+        runtime.shutdown().expect("runtime should shut down cleanly");
+    }
+
+    fn variant(index: usize, bandwidth: Option<u64>) -> VariantInfo {
+        VariantInfo {
+            stream_index: index,
+            bandwidth_bps: bandwidth,
+            width: 16,
+            height: 16,
+        }
+    }
+
+    #[test]
+    fn abr_decision_switches_down_on_starvation() {
+        let variants = [
+            variant(0, Some(200_000)),
+            variant(1, Some(600_000)),
+            variant(2, Some(2_400_000)),
+        ];
+
+        // Throughput below 0.8x of the active 2.4 Mbps variant; only the
+        // 200 kbps rung fits inside 500 kbps with the 20% margin.
+        let decision = abr_decision(&variants, 2, 500_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Switch(0));
+
+        // A bit more headroom reaches the 600 kbps rung (900k * 0.8 = 720k).
+        let decision = abr_decision(&variants, 2, 900_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Switch(1));
+
+        // Total starvation with no affordable rung: hold rather than drop
+        // below the floor.
+        let decision = abr_decision(&variants, 2, 100_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Hold);
+
+        // Not starved, and no higher rung is affordable: hold.
+        let decision = abr_decision(&variants, 2, 2_000_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Hold);
+    }
+
+    #[test]
+    fn abr_decision_switches_up_only_with_headroom() {
+        let variants = [
+            variant(0, Some(200_000)),
+            variant(1, Some(600_000)),
+            variant(2, Some(2_400_000)),
+        ];
+
+        // Throughput covers 2.4 Mbps with the 1.3x headroom factor: switch
+        // straight to the top rung.
+        let decision = abr_decision(&variants, 0, 3_500_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Switch(2));
+
+        // Marginal headroom: hold (no affordable higher variant).
+        let decision = abr_decision(&variants, 0, 700_000.0, 0.8, 0.8, 1.3);
+        assert_eq!(decision, AbrDecision::Hold);
+    }
+
+    #[test]
+    fn abr_decision_ignores_variants_without_bandwidth() {
+        let variants = [variant(0, Some(600_000)), variant(1, None)];
+
+        // A bandwidth-less variant is never chosen in either direction.
+        assert_eq!(
+            abr_decision(&variants, 0, 100_000.0, 0.8, 0.8, 1.3),
+            AbrDecision::Hold,
+            "starvation cannot switch to an unmeasured variant"
+        );
+        assert_eq!(
+            abr_decision(&variants, 1, 10_000_000.0, 0.8, 0.8, 1.3),
+            AbrDecision::Switch(0),
+            "an unmeasured active variant can still up-switch"
+        );
+        assert_eq!(
+            abr_decision(&variants, 1, 100.0, 0.8, 0.8, 1.3),
+            AbrDecision::Hold,
+            "no measurable candidate: hold"
+        );
+    }
+
+    #[test]
+    fn abr_decision_holds_for_single_or_unknown_active() {
+        let variants = [variant(0, Some(600_000))];
+        assert_eq!(
+            abr_decision(&variants, 0, 10.0, 0.8, 0.8, 1.3),
+            AbrDecision::Hold
+        );
+        // An out-of-range active index cannot be starved-computed; it still
+        // recovers into the ladder via the up path. (The supervisor gates
+        // this by requiring a known `active_variant` before deciding.)
+        assert_eq!(
+            abr_decision(&variants, 7, 10_000_000.0, 0.8, 0.8, 1.3),
+            AbrDecision::Switch(0)
+        );
     }
 }
 

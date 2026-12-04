@@ -51,6 +51,31 @@ from, to }`; the follow-up `SourceInfo` carries the refreshed
 `active_variant`. Switching to the active variant is a no-op; an
 out-of-range index fails without touching the pipeline.
 
+The same machinery runs automatically when the adaptive-bitrate supervisor is
+enabled via `RuntimeConfig::adaptive_bitrate` (off by default):
+
+```rust
+RuntimeConfig {
+    adaptive_bitrate: AdaptiveBitrateConfig::default(), // set `enabled: true`
+    ..RuntimeConfig::default()
+}
+```
+
+A supervisor thread samples `source_throughput_bytes_per_sec()` once per
+`sample_interval` and, while playing:
+
+- **Down**: throughput below `down_threshold` (0.8) of the active variant's
+  advertised `bandwidth_bps` switches to the highest variant that fits within
+  `down_headroom` (0.8) of the measured throughput. Fires immediately,
+  subject to the `switch_cooldown` (10s minimum between switches).
+- **Up**: throughput covering `up_threshold` (1.3) of a higher variant's
+  bandwidth, sustained for `upscale_hold` (10s), switches to the highest such
+  variant.
+
+Switches are position-preserving and emit the same `VariantSwitched` event.
+Variants without an advertised bandwidth are never chosen; local/file sources
+usually saturate the ladder and pin the top variant.
+
 How it works underneath:
 
 - Demuxer seeks use `AVSEEK_FLAG_BACKWARD` and hold video packets until the
@@ -90,6 +115,18 @@ a container stream index and is honored when a stream of the matching kind
 carries that index; otherwise the demuxer falls back to the first stream of
 that kind. The selection travels with the `MediaSource`, so it also survives
 the reopen that seeks perform.
+
+At load time the selection is set through
+`MediaSource::with_stream_selection`; after loading it can be changed with
+`EngineRuntime::switch_streams(selection)` (runtime track switching). Merge
+semantics apply there: kinds left at `None` keep their current selection, and
+to reset a kind to the demuxer default you pass its first container index
+from `MediaInfo::streams` explicitly. Requested indices are validated against
+the probed stream list (an unknown index or a kind/index mismatch fails
+without touching the pipeline). A no-op request does nothing; a real switch
+reloads the source with the merged selection, seeks back to the current
+position, and emits `PlaybackEvent::TracksSwitched { from, to }` with the
+full selections before and after.
 
 ### `DemuxedPacket`
 

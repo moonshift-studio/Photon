@@ -17,21 +17,26 @@ MediaSource
                                          │ splits by StreamKind
               ┌──────────────────────────┼──────────────────────────┐
               ▼                          ▼                          ▼
-     ┌────────────────┐        ┌────────────────┐         ┌────────────────┐
-     │ Video decoder  │        │ Audio decoder  │         │ Subtitle worker│
-     └───────┬────────┘        └───────┬────────┘         └───────┬────────┘
-             │ DecodedVideoFrame        │ DecodedAudioFrame        │ SubtitleCue
-             ▼                          ▼                          ▼
-     ┌────────────────┐        ┌────────────────┐         ┌────────────────┐
-     │ Pacing engine  │        │ Audio sink     │         │ Event pump     │
-     │ (MasterClock)  │        │ (CPAL/null)    │         └───────┬────────┘
-     └───────┬────────┘        └────────────────┘                 │
-             │ RenderFrame                                        │
-             ▼                                                    ▼
-     ┌────────────────┐                                  ┌────────────────┐
-     │   Renderer     │                                  │ subscribers    │
-     │ (Vulkan/slot)  │                                  │ (PlaybackEvent)│
-     └────────────────┘                                  └────────────────┘
+      ┌────────────────┐        ┌────────────────┐         ┌────────────────┐
+       │ Video decoder  │        │ Audio decoder  │         │ Subtitle worker│
+      └───────┬────────┘        └───────┬────────┘         └───────┬────────┘
+              │ DecodedVideoFrame        │ DecodedAudioFrame        │ DecodedSubtitleCue
+              ▼                          ▼                          ▼
+      ┌────────────────┐        ┌────────────────┐         ┌────────────────────┐
+      │ Pacing engine  │        │ Audio sink     │         │ Subtitle scheduler │
+      │ (MasterClock)  │        │ (CPAL/null)    │         │ (playback clock)   │
+      └───────┬────────┘        └────────────────┘         └───────┬────────────┘
+              │ RenderFrame                                        │ display-time cues
+              ▼                                                    ▼
+      ┌────────────────┐                                  ┌────────────────┐
+      │   Renderer     │                                  │ Event pump     │
+      │ (Vulkan/slot)  │                                  └───────┬────────┘
+      └────────────────┘                                          │
+                                                                  ▼
+                                                          ┌────────────────┐
+                                                          │ subscribers    │
+                                                          │ (PlaybackEvent)│
+                                                          └────────────────┘
 ```
 
 ## Threads
@@ -42,15 +47,20 @@ MediaSource
 | demux-dispatch-worker | Routes packets to per-kind channels, drops stale-source packets |
 | video-decoder-worker | Builds decoders from published parameters, decodes video |
 | audio-decoder-worker | Decodes + resamples audio to the device configuration |
-| subtitle-decoder-worker | Decodes text subtitles into `SubtitleCue` events |
+| subtitle-decoder-worker | Decodes text/bitmap subtitles into `DecodedSubtitleCue`s |
+| subtitle-scheduler-worker | Schedules decoded cues against the playback clock and emits display-time `SubtitleCue`/`SubtitleCleared` events |
 | audio-sink-worker | Pushes decoded audio to an `AudioFrameSink` |
 | renderer-worker | Calls `VideoRenderer::upload_frame` + `draw` |
 | engine-worker | Paces video against `MasterClock`, emits buffering events |
 | event-pump | Forwards worker events and records end-of-stream |
+| abr-worker | Optional: adaptive-bitrate supervisor that switches quality variants from measured source throughput (`RuntimeConfig::adaptive_bitrate`) |
 
 All workers are spawned with panic isolation (`catch_unwind`). A panicking
 worker becomes a `PlaybackEvent::WorkerError` and is reported again at
-`shutdown()`. See `src/engine/runtime.rs`.
+`shutdown()`. The `abr-worker` shares the runtime's control state
+(`Arc<EngineControl>`) so it can execute position-preserving variant switches
+itself; shutdown stops it first and joins it before signaling other workers.
+See `src/engine/runtime.rs`.
 
 ## Channels
 

@@ -451,6 +451,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: crate::core::ColorRange::Limited,
             color_transfer: crate::core::ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Nv12 {
                 y: VideoPlane::from_bytes(vec![16; 16], 3),
@@ -501,6 +502,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: crate::core::ColorRange::Limited,
             color_transfer: crate::core::ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![16; y_len], y_stride),

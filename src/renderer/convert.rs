@@ -5,7 +5,7 @@
 //! and the Vulkan presenter uses the same code for its swapchain uploads.
 
 use crate::{
-    core::{ColorRange, ColorSpace, ColorTransfer},
+    core::{ColorRange, ColorSpace, ColorTransfer, DEFAULT_HDR_SOURCE_PEAK_NITS},
     decoder::{VideoPlane, VideoPlanes},
     error::{EngineError, Result},
 };
@@ -17,7 +17,8 @@ use super::RenderFrame;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMappingMode {
     /// BT.2390 EETF: PQ/HLG EOTF to linear BT.2020, knee-based highlight
-    /// roll-off toward SDR range (1000 -> 100 nits), BT.2020 -> BT.709
+    /// roll-off toward the SDR range (source peak → 203 nits, per
+    /// `core::HdrMetadata` with a 1000-nit fallback), BT.2020 → BT.709
     /// gamut conversion, then sRGB encoding. Default.
     #[default]
     Bt2390,
@@ -205,6 +206,10 @@ impl RgbaConverter {
             color_range: frame.color_range,
             color_transfer: frame.color_transfer,
             tone_mapping,
+            source_peak: frame
+                .hdr_metadata
+                .map(|metadata| metadata.source_peak_or(HDR_SOURCE_PEAK_NITS))
+                .unwrap_or(HDR_SOURCE_PEAK_NITS),
         };
         let order = channel_order;
         let x_indices: &[u32] = &scaler.x_indices;
@@ -882,6 +887,9 @@ struct ColorParams {
     color_range: ColorRange,
     color_transfer: ColorTransfer,
     tone_mapping: ToneMappingMode,
+    /// Tone-mapping source peak in cd/m2 (MaxCLL / mastering metadata, with a
+    /// 1000 cd/m2 fallback for untagged sources).
+    source_peak: f64,
 }
 
 impl ColorParams {
@@ -900,15 +908,17 @@ impl ColorParams {
                 self.color_range,
                 self.color_transfer,
                 self.color_space,
+                self.source_peak,
             )
         }
     }
 }
 
-/// Nominal peak of HDR sources in cd/m2. HDR10 mastering metadata (MaxCLL) is
-/// not surfaced by the decoder, so both HDR10 and HLG assume the HLG
-/// reference display peak.
-const HDR_SOURCE_PEAK_NITS: f64 = 1000.0;
+/// Fallback peak of HDR sources in cd/m2, used when the frame carries no
+/// MaxCLL (CTA-861.3) or mastering-display (ST 2086) metadata. Matches the
+/// HLG reference display peak and the common HDR10 mastering peak; frames
+/// with side data use their declared peak instead (see `core::HdrMetadata`).
+const HDR_SOURCE_PEAK_NITS: f64 = DEFAULT_HDR_SOURCE_PEAK_NITS;
 /// Luminance that maps to SDR white after tone mapping (BT.2408 reference
 /// white). Highlights above this roll off into the 8-bit headroom.
 const TONE_MAP_TARGET_PEAK_NITS: f64 = 203.0;
@@ -960,10 +970,11 @@ fn hlg_inverse_oetf(signal: f64) -> f64 {
     }
 }
 
-/// BT.2390 EETF scale factor for the PQ-encoded luma `luma_nits`: 1.0 below
-/// the knee, rolling highlights off toward the target peak above it.
-fn bt2390_luma_scale(luma_nits: f64) -> f64 {
-    let src_norm = pq_oetf(HDR_SOURCE_PEAK_NITS);
+/// BT.2390 EETF scale factor for the PQ-encoded luma `luma_nits` of a source
+/// with `source_peak` cd/m2: 1.0 below the knee, rolling highlights off
+/// toward the target peak above it.
+fn bt2390_luma_scale(luma_nits: f64, source_peak: f64) -> f64 {
+    let src_norm = pq_oetf(source_peak);
     let max_lum = pq_oetf(TONE_MAP_TARGET_PEAK_NITS) / src_norm;
     let knee = 1.5 * max_lum - 0.5;
     let yp = pq_oetf(luma_nits) / src_norm;
@@ -981,11 +992,17 @@ fn bt2390_luma_scale(luma_nits: f64) -> f64 {
     p / yp
 }
 
-/// Tone maps linear BT.2020 RGB (cd/m2) to the SDR target range by scaling
-/// each channel's PQ encoding with the BT.2390 luma scale factor.
-fn bt2390_tone_map(red_nits: f64, green_nits: f64, blue_nits: f64) -> (f64, f64, f64) {
+/// Tone maps linear BT.2020 RGB (cd/m2) with a `source_peak` cd/m2 content
+/// peak to the SDR target range by scaling each channel's PQ encoding with
+/// the BT.2390 luma scale factor.
+fn bt2390_tone_map(
+    red_nits: f64,
+    green_nits: f64,
+    blue_nits: f64,
+    source_peak: f64,
+) -> (f64, f64, f64) {
     let luma = 0.2627 * red_nits + 0.6780 * green_nits + 0.0593 * blue_nits;
-    let scale = bt2390_luma_scale(luma);
+    let scale = bt2390_luma_scale(luma, source_peak);
     let map = |nits: f64| pq_eotf(pq_oetf(nits) * scale);
     (map(red_nits), map(green_nits), map(blue_nits))
 }
@@ -1002,7 +1019,8 @@ fn matrix_coefficients(color_space: ColorSpace) -> (f64, f64) {
 }
 
 /// Full HDR sample path: 8-bit YUV -> linear HDR -> BT.2390 tone map ->
-/// (BT.2020 -> BT.709 gamut) -> sRGB.
+/// (BT.2020 -> BT.709 gamut) -> sRGB. `source_peak` is the tone-mapping
+/// source peak in cd/m2 (see [`crate::core::HdrMetadata::source_peak_or`]).
 fn hdr_yuv_to_sdr_rgb(
     y: u8,
     u: u8,
@@ -1010,6 +1028,7 @@ fn hdr_yuv_to_sdr_rgb(
     color_range: ColorRange,
     color_transfer: ColorTransfer,
     color_space: ColorSpace,
+    source_peak: f64,
 ) -> (u8, u8, u8) {
     // 1. Normalize to luma [0, 1] and chroma [-0.5, 0.5].
     let (yf, cb, cr) = match color_range {
@@ -1033,7 +1052,7 @@ fn hdr_yuv_to_sdr_rgb(
     let blue_signal = yf + 2.0 * (1.0 - kb) * cb;
 
     // 3. EOTF to linear light in cd/m2. HLG is scene-referred, so the OOTF
-    //    (gamma 1.2 at the 1000 cd/m2 reference display) is applied first.
+    //    (gamma 1.2 at the source's reference display peak) is applied first.
     let (red_nits, green_nits, blue_nits) = match color_transfer {
         ColorTransfer::Hdr10 => (
             pq_eotf(red_signal),
@@ -1045,14 +1064,14 @@ fn hdr_yuv_to_sdr_rgb(
             let gs = hlg_inverse_oetf(green_signal);
             let bs = hlg_inverse_oetf(blue_signal);
             let scene_luma = 0.2627 * rs + 0.6780 * gs + 0.0593 * bs;
-            let ootf_scale = scene_luma.powf(0.2) * HDR_SOURCE_PEAK_NITS;
+            let ootf_scale = scene_luma.powf(0.2) * source_peak;
             (rs * ootf_scale, gs * ootf_scale, bs * ootf_scale)
         }
         ColorTransfer::Sdr => unreachable!("SDR frames take the fast path"),
     };
 
     // 4. BT.2390 tone mapping.
-    let (red_t, green_t, blue_t) = bt2390_tone_map(red_nits, green_nits, blue_nits);
+    let (red_t, green_t, blue_t) = bt2390_tone_map(red_nits, green_nits, blue_nits, source_peak);
 
     // 5. Normalize against the SDR reference white.
     let mut red_linear = (red_t / TONE_MAP_TARGET_PEAK_NITS).max(0.0);
@@ -1146,9 +1165,10 @@ mod tests {
     };
 
     use super::{
-        RgbaConfig, RgbaConverter, ScalingMode, ToneMappingMode, bilinear_row_positions,
-        bt2390_luma_scale, convert_frame_to_rgba, fit_dimensions, hdr_yuv_to_sdr_rgb,
-        hlg_inverse_oetf, interp2, interp2d, pq_eotf, pq_oetf, validate_plane_layout, yuv_to_rgb,
+        HDR_SOURCE_PEAK_NITS, RgbaConfig, RgbaConverter, ScalingMode, ToneMappingMode,
+        bilinear_row_positions, bt2390_luma_scale, convert_frame_to_rgba, fit_dimensions,
+        hdr_yuv_to_sdr_rgb, hlg_inverse_oetf, interp2, interp2d, pq_eotf, pq_oetf,
+        validate_plane_layout, yuv_to_rgb,
     };
     use crate::renderer::RenderFrame;
 
@@ -1178,6 +1198,7 @@ mod tests {
             },
             color_range: ColorRange::Limited,
             color_transfer: transfer,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![y; y_len], width as usize),
@@ -1369,6 +1390,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             color_transfer: ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![16, 235, 16, 235], 2),
@@ -1435,16 +1457,55 @@ mod tests {
     #[test]
     fn bt2390_scale_is_unity_below_knee_and_rolls_off_above() {
         // Far below the knee: untouched.
-        assert!((bt2390_luma_scale(20.0) - 1.0).abs() < 1e-9);
-        assert!((bt2390_luma_scale(0.0) - 1.0).abs() < 1e-9);
+        assert!((bt2390_luma_scale(20.0, HDR_SOURCE_PEAK_NITS) - 1.0).abs() < 1e-9);
+        assert!((bt2390_luma_scale(0.0, HDR_SOURCE_PEAK_NITS) - 1.0).abs() < 1e-9);
 
-        let five_hundred = bt2390_luma_scale(500.0);
-        let thousand = bt2390_luma_scale(1000.0);
+        let five_hundred = bt2390_luma_scale(500.0, HDR_SOURCE_PEAK_NITS);
+        let thousand = bt2390_luma_scale(1000.0, HDR_SOURCE_PEAK_NITS);
         assert!(five_hundred < 1.0, "500 nits should compress");
         assert!(
             thousand < five_hundred,
             "deeper highlights compress more: {thousand} vs {five_hundred}"
         );
+    }
+
+    #[test]
+    fn bt2390_scale_depends_on_source_peak() {
+        // A brighter declared peak compresses the same absolute luma harder.
+        let at_1000 = bt2390_luma_scale(1000.0, 1000.0);
+        let at_4000 = bt2390_luma_scale(1000.0, 4000.0);
+        assert!(at_1000 < 1.0);
+        assert!(
+            at_4000 < at_1000,
+            "a 4000-nit peak should compress 1000-nit luma more: {at_4000} vs {at_1000}"
+        );
+        // A source whose peak matches the SDR target needs no compression.
+        assert!((bt2390_luma_scale(203.0, 203.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hdr_output_follows_declared_source_peak() {
+        // PQ decoding is peak-independent, so the same Y sample yields the
+        // same absolute luma against both peaks; the brighter declared peak
+        // must compress it darker.
+        let sample = |peak: f64| {
+            let (r, _, _) = hdr_yuv_to_sdr_rgb(
+                128,
+                128,
+                128,
+                ColorRange::Limited,
+                ColorTransfer::Hdr10,
+                ColorSpace::Bt2020,
+                peak,
+            );
+            i32::from(r)
+        };
+        assert!(
+            sample(4000.0) < sample(1000.0),
+            "brighter source peak should map the same luma darker"
+        );
+        // With the fallback peak the output matches the legacy fixed path.
+        assert_eq!(sample(HDR_SOURCE_PEAK_NITS), sample(1000.0));
     }
 
     #[test]
@@ -1463,6 +1524,7 @@ mod tests {
                 ColorRange::Limited,
                 transfer,
                 ColorSpace::Bt2020,
+                HDR_SOURCE_PEAK_NITS,
             );
             let max = r.max(g).max(b);
             let min = r.min(g).min(b);
@@ -1485,6 +1547,7 @@ mod tests {
                 ColorRange::Limited,
                 ColorTransfer::Hlg,
                 ColorSpace::Bt2020,
+                HDR_SOURCE_PEAK_NITS,
             );
             assert!(
                 i32::from(r) >= previous,
@@ -1506,6 +1569,7 @@ mod tests {
             ColorRange::Limited,
             ColorTransfer::Hlg,
             ColorSpace::Bt2020,
+            HDR_SOURCE_PEAK_NITS,
         );
         assert!((210..=250).contains(&r), "HLG diffuse white landed at {r}");
         assert_eq!(r, g);
@@ -1522,6 +1586,7 @@ mod tests {
             ColorRange::Limited,
             ColorTransfer::Hdr10,
             ColorSpace::Bt2020,
+            HDR_SOURCE_PEAK_NITS,
         );
         assert_eq!(r, 255);
     }
@@ -1538,6 +1603,7 @@ mod tests {
             ColorRange::Limited,
             ColorTransfer::Hdr10,
             ColorSpace::Bt2020,
+            HDR_SOURCE_PEAK_NITS,
         );
         assert!((150..=250).contains(&r), "HDR10 mid-gray landed at {r}");
         assert_eq!(r, g);

@@ -25,8 +25,8 @@ pub mod prelude {
     pub use crate::engine::{EngineBuilder, EngineRuntime, PlaybackState, RuntimeConfig};
     pub use crate::error::{EngineError, Result};
     pub use crate::events::{
-        AudioStreamInfo, MediaInfo, PlaybackEvent, StreamInfo, SubtitleCue, VariantInfo,
-        VideoStreamInfo,
+        AudioStreamInfo, MediaInfo, PlaybackEvent, StreamInfo, SubtitleBitmap, SubtitleCue,
+        VariantInfo, VideoStreamInfo,
     };
     pub use crate::renderer::{
         ChannelOrder, LatestFrameRenderer, LatestFrameSlot, RenderFrame, RgbaConfig, RgbaConverter,

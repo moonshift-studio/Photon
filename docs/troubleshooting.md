@@ -99,10 +99,17 @@ unavailable. See [formats.md](formats.md#network-and-protocols).
 
 ### Subtitles missing
 
-- Bitmap subtitles (PGS/DVD/DVB) are intentionally skipped.
-- The engine emits cues as events but does not render them; your UI must display
-  them.
-- Verify cues arrive via `PlaybackEvent::SubtitleCue`.
+- Cues are scheduled against the playback clock: `SubtitleCue` fires only
+  while the cue window covers the current position. If your demo exits on
+  `Ended`, note the demuxer reaches EOF before the last cue on text-only
+  sources — keep observing briefly afterwards (see
+  [events.md](events.md#draining-after-ended)).
+- Bitmap subtitles (PGS/DVD/DVB) decode into `SubtitleCue::bitmap` (RGBA);
+  the engine does not composite them into video frames — blend them yourself.
+- Verify cues arrive via `PlaybackEvent::SubtitleCue`, or poll
+  `EngineRuntime::active_subtitle()`.
+- Check the stream is selected (`StreamSelection.subtitle`, first subtitle
+  stream by default).
 
 ### HDR looks washed out
 
@@ -114,8 +121,9 @@ looks wrong:
   and decode as `Sdr`).
 - Check that `ToneMappingMode::Clip` is **not** set in `RgbaConfig` /
   `VulkanPresentConfig` — it bypasses tone mapping.
-- Mastering metadata (MaxCLL) is not parsed; a 1000 cd/m² source peak is
-  assumed. Sources mastered brighter than that clip slightly.
+- Tone mapping uses the source peak from MaxCLL/mastering-display side data
+  when present; files without it assume a 1000 cd/m² peak. Sources mastered
+  brighter than 1000 cd/m² without side data clip slightly.
 
 ### 10-bit content looks banded
 

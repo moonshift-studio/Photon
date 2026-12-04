@@ -16,7 +16,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use media_playback_engine::{
     Result,
     demuxer::MediaSource,
-    engine::{EngineBuilder, EngineRuntime, PipelineBackends, RuntimeConfig},
+    engine::{AdaptiveBitrateConfig, EngineBuilder, EngineRuntime, PipelineBackends, RuntimeConfig},
     events::{MediaInfo, PlaybackEvent},
     renderer::{RenderFrame, VideoRenderer},
 };
@@ -208,6 +208,30 @@ fn spawn_runtime(frame_tx: Sender<RenderFrame>) -> EngineRuntime {
         .expect("engine runtime should spawn")
 }
 
+fn spawn_abr_runtime(frame_tx: Sender<RenderFrame>) -> EngineRuntime {
+    EngineBuilder::new()
+        .with_backends(PipelineBackends::ffmpeg_with_null_renderer())
+        .with_renderer(Box::new(ProbeRenderer { frame_tx }))
+        .with_runtime_config(RuntimeConfig {
+            engine_tick_wait: Duration::from_millis(2),
+            renderer_idle_wait: Duration::from_millis(2),
+            audio_sink_idle_wait: Duration::from_millis(2),
+            // Fast policy for the fixture: local-disk throughput dwarfs the
+            // ladder, so the supervisor should climb to the top rung within
+            // the upscale hold window.
+            adaptive_bitrate: AdaptiveBitrateConfig {
+                enabled: true,
+                sample_interval: Duration::from_millis(100),
+                switch_cooldown: Duration::from_millis(200),
+                upscale_hold: Duration::from_millis(300),
+                ..AdaptiveBitrateConfig::default()
+            },
+            ..RuntimeConfig::default()
+        })
+        .build()
+        .expect("engine runtime should spawn")
+}
+
 /// Collects events until a `SourceInfo` satisfying `predicate` arrives.
 fn wait_for_source_info(
     events: &Receiver<PlaybackEvent>,
@@ -391,6 +415,65 @@ fn switch_variant_requires_a_loaded_adaptive_source() {
         runtime.switch_variant(0).is_err(),
         "switching without a loaded source should fail"
     );
+
+    runtime
+        .shutdown()
+        .expect("runtime should shut down cleanly");
+}
+
+/// The automatic bitrate supervisor climbs to the top variant when measured
+/// throughput covers it (local-disk reads dwarf the fixture ladder), using
+/// the same position-preserving switch as the manual API.
+#[test]
+fn adaptive_bitrate_supervisor_climbs_to_the_top_variant() {
+    let fixture = HlsFixture::generate();
+    let (frame_tx, frame_rx) = unbounded();
+    let mut runtime = spawn_abr_runtime(frame_tx);
+    let events = runtime.subscribe();
+
+    runtime
+        .load(MediaSource::new(fixture.master_uri()))
+        .expect("master playlist should load");
+
+    let info = wait_for_source_info(&events, Duration::from_secs(10), |info| {
+        !info.variants.is_empty()
+    });
+    if info.variants.iter().all(|variant| variant.bandwidth_bps.is_none()) {
+        // This FFmpeg build does not surface `BANDWIDTH` as the stream bit
+        // rate, so the supervisor has no ladder to reason about. The manual
+        // switching test above covers the switching machinery itself.
+        eprintln!("skipping ABR test: this FFmpeg build exposes no variant bandwidth");
+        runtime
+            .shutdown()
+            .expect("runtime should shut down cleanly");
+        return;
+    }
+    assert_eq!(info.active_variant, Some(0), "startup selects the first variant");
+
+    runtime.play().expect("playback should start");
+
+    let switch = wait_for_event(
+        &events,
+        Duration::from_secs(15),
+        |event| matches!(event, PlaybackEvent::VariantSwitched { to: 1, .. }),
+    );
+    assert!(
+        matches!(switch, PlaybackEvent::VariantSwitched { from: Some(0), to: 1 }),
+        "unexpected switch event: {switch:?}"
+    );
+
+    let reloaded = wait_for_source_info(&events, Duration::from_secs(10), |info| {
+        info.active_variant == Some(1)
+    });
+    assert_eq!(
+        reloaded.video.expect("selected video").width,
+        256,
+        "the supervisor should have moved to the high variant"
+    );
+
+    // Decoded frames must reflect the new variant.
+    let frame = wait_for_frame(&frame_rx, 256);
+    assert_eq!(frame.height, 192);
 
     runtime
         .shutdown()

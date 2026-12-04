@@ -15,6 +15,8 @@ additional work.
 - Worker-per-stage threads with bounded channels and panic isolation.
 - FFmpeg demux/decode, CPAL audio, Vulkan present.
 - Feature-independent offscreen RGBA path with HDR (HDR10/HLG) tone mapping.
+- HDR tone mapping keyed off per-frame mastering metadata (MaxCLL/MaxFALL,
+  ST 2086 mastering peak) instead of a fixed source assumption.
 - Per-kind track selection and a full stream listing per source.
 - Demuxed-bytes counter and rolling throughput estimate for buffering UIs.
 - Single-open architecture for sources.
@@ -24,17 +26,18 @@ additional work.
 
 | Area | Current state |
 | --- | --- |
-| HDR | Tone-mapped (BT.2390) to SDR in the GPU shader (windowed) or CPU converter (offscreen); no MaxCLL/MaxFALL parsing, fixed 1000-nit source assumption |
+| HDR | Tone-mapped (BT.2390) to SDR in the GPU shader (windowed) or CPU converter (offscreen); source peak parsed from MaxCLL/mastering-display side data, with a 1000 cd/m² fallback for untagged sources. MaxFALL is surfaced but not used for tone mapping |
 | Hardware decode | None (software only); `ffmpeg-next` 9.x lacks hwaccel context access |
 | Network | Disabled in the current FFmpeg build (`CONFIG_NETWORK 0`) |
 | 10-bit | Downconverted to 8-bit YUV420P before conversion |
-| Subtitles | Text/ASS events only; no rendering, bitmap skipped |
-| Audio | F32 devices only; no runtime track switching (selection applies at load) |
+| Subtitles | Text/ASS/bitmap cues decode and are scheduled to display time (`SubtitleCue`/`SubtitleCleared`, `active_subtitle()`); bitmap cues carry RGBA payloads the consumer composites — the engine does not render cues into video frames, and ASS styling is not applied (tags are stripped) |
+| Audio | F32 devices only; runtime track switching applies a full per-kind selection reload (`switch_streams`), not a gapless swap |
 | Platform | Windowed/Vulkan path is Win32-only |
 | Packaging | Manual FFmpeg DLL deployment; no installer |
 | API stability | v0.1, pre-1.0, edition 2024 |
 | Licensing | LGPL build (no GPL/nonfree), dynamic DLLs — comply with LGPL notices/relinking |
 | Performance | Windowed present does GPU YUV→RGB/scaling/HDR; offscreen `RgbaConverter` remains CPU-side. Decode is software, so the pipeline can still be decode-bound |
+| Adaptive streaming | HLS variants with manual switching and an opt-in automatic bitrate supervisor; network sources and DASH are blocked by the FFmpeg build, audio renditions (`EXT-X-MEDIA`) are not modeled |
 
 ## Detailed limitations
 
@@ -44,8 +47,9 @@ additional work.
   converted to 8-bit YUV420P.
 - HDR10/HLG are tone-mapped to SDR with the BT.2390 EETF (BT.2020 → BT.709
   gamut, sRGB encode) in the GPU shader (windowed) or the CPU converter
-  (offscreen). Mastering metadata (MaxCLL, MaxFALL) is not parsed; both
-  transfers assume a 1000 cd/m² source peak, and tone mapping happens in 8-bit
+  (offscreen). The tone-mapping source peak comes from the frame's mastering
+  metadata (MaxCLL preferred, else the ST 2086 mastering display peak); sources
+  without side data assume a 1000 cd/m² peak, and tone mapping happens in 8-bit
   YUV after decode.
 - No rotation metadata handling is surfaced (SAR is handled for letterboxing).
 - Seek is keyframe-based and backward; frame-accurate seeks decode forward.
@@ -59,10 +63,27 @@ additional work.
 
 ### Subtitles
 
-- ASS cues expose raw dialogue lines (formatting tags included).
-- Bitmap subtitles are skipped.
-- Subtitle stream selection works at load, but cues are not scheduled/rendered
-  beyond emission.
+- ASS/SSA cues yield dialogue text with inline formatting stripped:
+  `{\...}` override blocks, the leading ASS fields, and escapes are removed
+  (`\N`/`\n` become line breaks, `\h` a space). Styles are not applied and
+  no text shaping/rasterization happens — consumers render the plain text
+  with their own fonts.
+- Bitmap subtitles (PGS, DVB, DVD) decode into `SubtitleCue::bitmap`:
+  tightly packed RGBA8 plus frame placement (`x`/`y`). Multiple rects of one
+  cue are composited into a single image. The engine does not composite the
+  image into video frames (the windowed presenter has no overlay path yet);
+  consumers blend `rgba` over the frame themselves.
+- Cues are scheduled against the playback clock by a dedicated
+  subtitle-scheduler worker: `SubtitleCue` fires when a cue becomes
+  displayable (not when it decodes), `SubtitleCleared` when the displayable
+  set empties, and `EngineRuntime::active_subtitle()` mirrors the active cue.
+  Seeks re-derive the display state; decoded cues are retained for backward
+  seeks up to `RuntimeConfig::subtitle_retention_bytes` (8 MiB, oldest
+  expired cues evicted first), so a cue can be missed after a long backward
+  seek whose history was evicted.
+- One subtitle stream is selected at a time; cues from overlapping windows
+  are each delivered, but the active-cue mirror exposes only the
+  latest-starting one (no stacking).
 
 ### Rendering
 
@@ -71,34 +92,37 @@ additional work.
   YUV→RGB, scaling, letterboxing, HDR tone mapping, and sRGB encode in
   `present.wgsl` on the GPU. There is no CPU RGBA conversion or full-frame
   readback in that path.
-- The shader is compiled to SPIR-V at build time (`build.rs` + `naga`), so no
-  runtime shader compiler is needed.
 - The offscreen `RgbaConverter` remains CPU-side by design for embedding into
   wgpu/egui/SDL, BMP dumps, and tests; `present_bench` measures that path.
-- The presenter adapts to the swapchain format: UNORM targets get sRGB-encoded
-  values from the shader, while `*_SRGB` targets get linear values so the
-  hardware performs the encode once. UNORM formats are still preferred when
-  available.
-- `VulkanRenderer` in `vulkan_backend.rs` is a standalone upload-planning
-  scaffold for consumers building their own GPU pipeline; the windowed
-  presenter has its own complete GPU path and does not use it.
-- HDR tone mapping assumes a fixed 1000 cd/m² source peak; MaxCLL/MaxFALL are
-  not parsed (see [Video](#video)).
+- The presenter prefers `*_SRGB` swapchain formats so the hardware performs the
+  sRGB encode once (the shader outputs linear values); UNORM targets are still
+  supported and get the encode from the shader.
+- HDR tone mapping uses the source peak declared by the frame's mastering
+  metadata (MaxCLL, else the ST 2086 mastering display peak; MaxFALL is exposed
+  but not used for tone mapping). Sources without side data fall back to a
+  1000 cd/m² peak (see [Video](#video)).
 - Video decode is software-only, so moving conversion to the GPU removes the
   per-pixel CPU cost but not the decode cost; playback can still be decode-bound.
-- The presenter requires a Vulkan device with graphics + present queues and
-  `COLOR_ATTACHMENT` swapchain support; the offscreen GPU test skips itself when
-  no such device is available (e.g. headless CI).
+- The presenter works on devices whose graphics and present queues live in
+  different families (the swapchain is created in concurrent sharing mode), and
+  falls back to rendering offscreen + copying into the swapchain when its
+  images do not support `COLOR_ATTACHMENT` usage. It still needs a Vulkan
+  device with present support for the window surface; the offscreen GPU test
+  skips itself when no Vulkan device is available (e.g. headless CI).
 
 ### Demuxer
 
-- One stream per kind (video/audio/subtitle), selectable at load.
+- One stream per kind (video/audio/subtitle) is active at a time; the selection
+  applies at load (`MediaSource::with_stream_selection`) and can be switched
+  mid-playback with `EngineRuntime::switch_streams` (position-preserving
+  reload, merged per-kind selection).
 - Adaptive streaming: HLS master playlists are supported with quality-variant
-  discovery and manual `switch_variant` switching. Network protocols are
-  disabled in the current FFmpeg build, so adaptive sources are limited to
-  local/file playlists until FFmpeg is rebuilt with network enabled; DASH is
-  unsupported (`libxml2` is disabled); automatic bitrate switching is on the
-  roadmap.
+  discovery, manual `switch_variant` switching, and an opt-in automatic
+  bitrate supervisor (`RuntimeConfig::adaptive_bitrate`) that moves between
+  variants from measured source throughput. Network protocols are disabled in
+  the current FFmpeg build, so adaptive sources are limited to local/file
+  playlists until FFmpeg is rebuilt with network enabled; DASH is unsupported
+  (`libxml2` is disabled); audio renditions (`EXT-X-MEDIA`) are not modeled.
 - Network protocols unavailable in the current build.
 
 ### API/operations
@@ -113,21 +137,20 @@ additional work.
 
 1. **Hardware-accelerated decode** (NVDEC/D3D11VA) — currently blocked by
    `ffmpeg-next`; would require raw FFI to `AVCodecContext`.
-2. **HDR mastering metadata** — surface MaxCLL/MaxFALL instead of the fixed
-   1000-nit source assumption; windowed tone mapping already runs on the GPU.
-3. **Runtime track switching** — apply `StreamSelection` mid-playback with
-   pipeline flush, instead of at load time.
-4. **Subtitle rendering** — schedule and draw cues (including ASS styling).
-5. **Automatic adaptive bitrate switching** — HLS variant switching is manual
-   today; add a throughput-driven ABR policy on top of `switch_variant`, plus
-   audio-rendition (`EXT-X-MEDIA`) support and DASH sources.
+2. **Subtitle rendering** — an overlay path in the presenters that composites
+   `SubtitleCue::bitmap` and rasterizes text cues (including ASS styling);
+   the scheduling half already lives in the runtime.
+3. **Adaptive streaming extras** — audio renditions (`EXT-X-MEDIA`) on top of
+   the existing manual/ABR variant switching, and DASH sources (blocked by the
+   `libxml2`-less FFmpeg build).
 
 ## Suggested additions for a production player
 
 - Packaging: bundle FFmpeg DLLs, add an installer, verify LGPL compliance.
 - Enable FFmpeg network protocols if remote playback is needed.
 - Add hardware decode (the windowed GPU YUV sampling path already exists).
-- Implement subtitle rendering (including ASS styling) or integrate a renderer.
+- Add a subtitle overlay to the windowed/Vulkan presenter (bitmap compositing
+  plus text rasterization, ideally ASS styling) or integrate a renderer.
 - Broaden platform support (D3D11/Metal/wgpu presenter).
 - Expand integration tests (codecs, containers, seek accuracy, long-running,
   HDR sources, multi-track selection).

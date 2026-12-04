@@ -71,8 +71,17 @@ pub struct RuntimeConfig {
     pub renderer_idle_wait: Duration,     // 8 ms
     pub audio_sink_idle_wait: Duration,   // 4 ms
     pub buffering_stall_threshold: Duration, // 300 ms
+    pub adaptive_bitrate: AdaptiveBitrateConfig, // disabled
+    pub subtitle_retention_bytes: usize,  // 8 MiB
 }
 ```
+
+`AdaptiveBitrateConfig` enables an automatic bitrate supervisor for adaptive
+(HLS) sources: it samples `source_throughput_bytes_per_sec()` and switches
+variants when measured throughput starves the active one or sustains enough
+headroom for a higher one. Every switch reuses `switch_variant` (reload +
+position-preserving seek) and emits `VariantSwitched`. See
+[demuxer.md](demuxer.md) for the full policy.
 
 Use it to tune latency/throughput or speed up tests:
 
@@ -96,6 +105,7 @@ All methods are thread-safe and return immediately (commands are queued).
 | `pause()` | → `Paused` | Pauses clock and flushes audible tail |
 | `seek(MediaTime)` | → `Seeking` | Backward keyframe seek; flushes all stages; emits `Seeked` |
 | `switch_variant(usize)` | → `Loading`/`Seeking` | Adaptive quality switch (HLS): reloads the master with the variant's video stream and seeks back to the position; emits `VariantSwitched` |
+| `switch_streams(StreamSelection)` | → `Loading`/`Seeking` | Runtime track switch (audio/subtitle/video): reloads with the merged selection and seeks back to the position; emits `TracksSwitched`. Kinds left at `None` keep their selection; requested indices are validated against `MediaInfo::streams` |
 | `stop()` | → `Idle` | Rewinds to zero and flushes |
 | `shutdown()` | — | Idempotent; joins all workers. Also runs on `Drop` |
 
@@ -109,7 +119,9 @@ before `play`/`pause`/`seek`.
 | --- | --- |
 | `playback_state()` | Mirrored `PlaybackState` |
 | `position()` | Current media position (`MediaTime`) from the clock |
+| `active_subtitle()` | Cue displayable at the current position, if any (mirrored by the subtitle scheduler) |
 | `media_info()` | Latest probed `MediaInfo`, if any |
+| `stream_selection()` | `StreamSelection` of the loaded source, if any |
 | `pipeline_stats()` | Queue depths plus source-byte progress (`PipelineStats`) |
 | `source_bytes_read()` | Total demuxed payload bytes since spawn |
 | `source_throughput_bytes_per_sec()` | Rolling demuxed-bytes rate, when estimated |

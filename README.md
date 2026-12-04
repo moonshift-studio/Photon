@@ -48,7 +48,7 @@ Building a custom player window:
 - Present them with `VulkanPresentRenderer` against your own winit/Win32 window; pick `ScalingMode::Bilinear` (default) or `Nearest` via `VulkanPresentConfig`.
 - Or go offscreen: `RgbaConverter::new(RgbaConfig { width, height, .. })` + `converter.convert(&frame)` returns an RGBA slice ready for any texture uploader. HDR10/HLG frames are tone-mapped to SDR automatically (opt out with `ToneMappingMode::Clip`).
 - Choose an audio output device: `media_playback_engine::audio::list_output_devices()` + `EngineBuilder::with_ffmpeg_cpal_audio_output_on_device(name, config)`.
-- Consume text subtitles: `PlaybackEvent::SubtitleCue { start_micros, end_micros, text }`.
+- Consume subtitles: `PlaybackEvent::SubtitleCue` fires when a cue becomes displayable (scheduled against the playback clock, seek-aware), `PlaybackEvent::SubtitleCleared` when the active cue ends, and `runtime.active_subtitle()` mirrors the latest displayable cue. Text cues are plain (ASS tags stripped); bitmap cues (PGS/DVB/DVD) carry an RGBA `SubtitleBitmap` to composite over the frame.
 - Pick tracks at load: `MediaSource::new(uri).with_stream_selection(StreamSelection { audio: Some(2), .. })`; `MediaInfo::streams` lists every selectable stream (language/title included).
 - React to slow/network sources: `PlaybackEvent::Buffering { buffering }` fires on frame-production stalls (`RuntimeConfig::buffering_stall_threshold`, default 300 ms) and recovers when frames flow again; `runtime.source_throughput_bytes_per_sec()` + `pipeline_stats().source_bytes_read` estimate prebuffer progress.
 - See `examples/minimal_player.rs` and the `player` module for the reference wiring, and `examples/events_cli.rs` for the event/metadata surface.
@@ -60,8 +60,6 @@ Native requirements: FFmpeg libraries (headers/libs + `.pc` files) and `libclang
 Remaining planned work, in rough priority order:
 
 - **Hardware-accelerated decode** (NVDEC/D3D11VA): currently blocked — `ffmpeg-next` 9.x does not expose hwaccel contexts (`hw_device_ctx`, `get_format`); implementing it requires raw FFI against `AVCodecContext`.
-- **HDR mastering metadata**: surface MaxCLL/MaxFALL instead of the fixed 1000-nit source assumption (windowed tone mapping already runs on the GPU).
-- **Runtime track switching**: apply `StreamSelection` mid-playback with a pipeline flush, instead of at load time.
 
 ## Docs note
 
@@ -74,19 +72,19 @@ cargo doc --features full-stack --open
 
 ## Current capabilities
 
-- Engine runtime with explicit state transitions (`Idle`, `Loading`, `Playing`, `Paused`, `Seeking`) and an event channel (`StateChanged`, `Ended`, `Seeked`, `SourceInfo`, `LoadFailed`, `WorkerError`, `SubtitleCue`, `Buffering`)
+- Engine runtime with explicit state transitions (`Idle`, `Loading`, `Playing`, `Paused`, `Seeking`) and an event channel (`StateChanged`, `Ended`, `Seeked`, `SourceInfo`, `LoadFailed`, `WorkerError`, `SubtitleCue`, `SubtitleCleared`, `Buffering`, `VariantSwitched`, `TracksSwitched`)
 - FFmpeg demux/decode with probed media metadata (duration, resolution, fps, codec, streams) and fast backward keyframe seeking
 - **Single-open architecture**: the demuxer publishes per-stream codec parameters + time bases to a shared slot; decoders build contexts from it instead of reopening the source — one open per load, network-friendly
 - Worker panic isolation: panicking workers surface as live `WorkerError` events and are recorded at shutdown
-- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR10/HLG frames are tone-mapped to SDR in the GPU shader (windowed) or CPU converter (offscreen) with the BT.2390 EETF, BT.2020→BT.709 and sRGB
-- **Track selection**: one stream per kind, chosen per load via `StreamSelection` (container index, with first-of-kind fallback); `MediaInfo::streams` lists every selectable stream with language/title tags
-- **Adaptive streaming**: HLS master playlists expose every quality variant (`MediaInfo::variants`) and switch at runtime with `EngineRuntime::switch_variant` (position-preserving, `VariantSwitched` event); local/file playlists work out of the box — HTTP(S) needs an FFmpeg build with network enabled
+- 10-bit sources (yuv420p10le, P010) decode via automatic 8-bit YUV420P down-conversion; HDR10/HLG frames are tone-mapped to SDR in the GPU shader (windowed) or CPU converter (offscreen) with the BT.2390 EETF, BT.2020→BT.709 and sRGB, using the source peak from MaxCLL/mastering-metadata side data (1000 cd/m² fallback)
+- **Track selection**: one stream per kind, chosen per load via `StreamSelection` (container index, with first-of-kind fallback) or switched mid-playback with `EngineRuntime::switch_streams` (position-preserving reload, merged selection, `TracksSwitched` event); `MediaInfo::streams` lists every selectable stream with language/title tags
+- **Adaptive streaming**: HLS master playlists expose every quality variant (`MediaInfo::variants`) and switch at runtime with `EngineRuntime::switch_variant` (position-preserving, `VariantSwitched` event); an opt-in automatic bitrate supervisor (`RuntimeConfig::adaptive_bitrate`) moves between variants from measured source throughput; local/file playlists work out of the box — HTTP(S) needs an FFmpeg build with network enabled
 - **Source progress**: demuxed byte counter and rolling bytes/second estimate exposed through `source_bytes_read()` / `pipeline_stats()` for buffering UIs
 - Audio: CPAL output resampled to the device rate/channels, device enumeration + selection by name, volume/mute control, pause/seek flushing
-- Subtitles: text/ASS cues decoded and delivered as `SubtitleCue` events (bitmap cues are skipped)
+- **Subtitle scheduling**: text/ASS/bitmap cues are decoded and displayed at their cue window (`SubtitleCue` on entry, `SubtitleCleared` on exit, `EngineRuntime::active_subtitle()` for polling); ASS formatting tags are stripped, bitmap cues decode to RGBA with frame placement, and the windowed player surfaces the active cue in the title bar. The engine does not composite cues into video frames (consumer overlay is planned)
 - Video colors: BT.601/BT.709/BT.2020 matrices with limited/full luma range, pixel-aspect-ratio-aware letterboxing
 - **Offscreen output**: feature-independent `RgbaConverter` renders frames into RGBA buffers (bilinear/nearest, letterboxed) for embedding into wgpu/egui/SDL — no Vulkan required
-- Windowed winit playback loop with a GPU Vulkan present path: a WGSL shader samples YUV420p/NV12 planes and does the color matrix, scaling/letterbox, HDR tone mapping and sRGB encode on the GPU (no CPU RGBA conversion)
+- Windowed winit playback loop with a GPU Vulkan present path: a WGSL shader samples YUV420p/NV12 planes and does the color matrix, scaling/letterbox, HDR tone mapping and sRGB encode on the GPU (no CPU RGBA conversion); works with split graphics/present queue families and falls back to offscreen render + copy when swapchain images lack `COLOR_ATTACHMENT` usage
 - `VulkanRenderer` upload-planning scaffold retained for consumers building their own GPU YUV pipeline (the presenter does not use it)
 
 ## Feature flags

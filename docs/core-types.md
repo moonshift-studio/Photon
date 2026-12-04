@@ -85,6 +85,14 @@ pub enum ColorTransfer {
     Hdr10, // SMPTE ST 2084 (PQ)
     Hlg,   // ARIB STD-B67
 }
+
+pub struct HdrMetadata {
+    pub max_cll: Option<f64>,                   // cd/m², CTA-861.3 side data
+    pub max_fall: Option<f64>,                  // cd/m², CTA-861.3 side data
+    pub mastering_max_luminance: Option<f64>,   // cd/m², ST 2086 side data
+}
+
+pub const DEFAULT_HDR_SOURCE_PEAK_NITS: f64 = 1000.0;
 ```
 
 Notes:
@@ -95,6 +103,9 @@ Notes:
 - `ColorTransfer` flags HDR10/HLG sources; the GPU shader (windowed) and the
   offscreen converter tone-map them to SDR (BT.2390) by default. See
   [renderer.md](renderer.md) for `ToneMappingMode`.
+- `HdrMetadata` is populated per frame from FFmpeg side data (all fields `None`
+  when absent). `source_peak_or(fallback)` returns the tone-mapping source
+  peak: MaxCLL, else the mastering display peak, else `fallback`.
 
 ## Mapping summary
 
@@ -104,6 +115,7 @@ Notes:
 | `ColorSpace` | BT.2020 → Bt2020; BT.601 family → Bt601; default Bt709 |
 | `ColorRange` | JPEG/`YUVJ*` → Full; default Limited |
 | `ColorTransfer` | PQ → Hdr10; HLG → Hlg; default Sdr |
+| `HdrMetadata` | `AV_FRAME_DATA_CONTENT_LIGHT_LEVEL` (MaxCLL/MaxFALL) and `AV_FRAME_DATA_MASTERING_DISPLAY_METADATA` (mastering peak) side data; `None` when absent |
 
 See [decoder.md](decoder.md#color-metadata) for the exact source values.
 

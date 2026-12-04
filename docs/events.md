@@ -41,9 +41,11 @@ blocks a worker.
 | `Ended` | — | Demuxer reaches EOF |
 | `Seeked` | `target: MediaTime` | Seek pipeline flushed and applied |
 | `VariantSwitched` | `from: Option<usize>`, `to: usize` | An adaptive (HLS) quality switch was requested; indices into `MediaInfo::variants` |
+| `TracksSwitched` | `from: StreamSelection`, `to: StreamSelection` | A runtime track switch (`EngineRuntime::switch_streams`) was applied; carries the full per-kind selection before and after |
 | `LoadFailed` | `source`, `message` | Source could not be opened or seek failed |
 | `WorkerError` | `worker`, `message` | A pipeline worker failed mid-playback |
-| `SubtitleCue` | `SubtitleCue` | A text subtitle cue became displayable |
+| `SubtitleCue` | `SubtitleCue` | A subtitle cue became displayable (scheduled against the playback clock) |
+| `SubtitleCleared` | — | The displayable cue set became empty (cue window ended, or a seek left every cue) |
 | `Buffering` | `buffering: bool` | Frame production stalled/recovered |
 
 ## Metadata types
@@ -115,7 +117,8 @@ runtime.load(source)?;
 
 A requested index that does not name a stream of the matching kind falls back
 to the demuxer default (first stream of that kind). Selection applies when
-the source loads; mid-playback switching is not supported yet.
+the source loads; mid-playback switching is available through
+`EngineRuntime::switch_streams`.
 
 ## Subtitles
 
@@ -124,17 +127,45 @@ pub struct SubtitleCue {
     pub start_micros: i64,
     pub end_micros: i64,
     pub text: String,
+    pub bitmap: Option<SubtitleBitmap>,
+}
+
+pub struct SubtitleBitmap {
+    pub rgba: Arc<[u8]>, // packed RGBA8, row-major
+    pub width: u32,
+    pub height: u32,
+    pub x: u32, // placement inside the video frame
+    pub y: u32,
 }
 ```
 
 - `start()` / `end()` return `MediaTime`.
 - Text subtitles (SRT, WebVTT, etc.) yield plain text.
-- ASS/SSA cues yield the raw dialogue line, including formatting tags.
-- Bitmap subtitles (PGS, DVD, DVB) are skipped.
+- ASS/SSA cues yield dialogue text with inline formatting tags stripped:
+  `{\...}` override blocks, prefix fields (`Layer, Start, End, Style, ...`),
+  and escapes are removed; `\N`/`\n` become line breaks and `\h` a space.
+  Styling is not applied — see [limitations](limitations.md#subtitles).
+- Bitmap subtitles (PGS, DVB, DVD) decode into `cue.bitmap` (RGBA image plus
+  frame placement); `text` is empty for those cues. Compositing the image is
+  the consumer's job — the engine does not draw into video frames.
 - Malformed cues are tolerated and logged to stderr; decoding continues.
 
-The engine emits cues when they decode; it does **not** schedule them. Your UI
-should display a cue while `start() <= position < end()`.
+The runtime **schedules** cues: a subtitle-scheduler worker buffers decoded
+cues and emits them when their display window covers the playback position —
+`SubtitleCue` while displayable, `SubtitleCleared` when the last displayable
+cue ends (or a seek lands outside every cue). Seeks re-derive the displayable
+set, so a cue straddling the seek target is re-shown. The latest displayable
+cue is also readable without events:
+
+```rust
+if let Some(cue) = runtime.active_subtitle() {
+    // Render cue.text or composite cue.bitmap now.
+}
+```
+
+Retention: decoded cues are kept for the loaded source so backward seeks can
+re-display them, evicted oldest-first past
+`RuntimeConfig::subtitle_retention_bytes` (default 8 MiB).
 
 ## Buffering
 
@@ -161,6 +192,7 @@ match event {
     PlaybackEvent::SourceInfo(info) => update_ui_metadata(&info),
     PlaybackEvent::StateChanged { to, .. } => update_ui_state(to),
     PlaybackEvent::SubtitleCue(cue) => show_subtitle(cue),
+    PlaybackEvent::SubtitleCleared => clear_subtitle(),
     PlaybackEvent::Buffering { buffering } => set_spinner(buffering),
     PlaybackEvent::WorkerError { worker, message } => {
         log::error!("worker {worker} failed: {message}");
@@ -178,6 +210,8 @@ The runtime survives `LoadFailed` and `WorkerError` in most cases; check
 
 ## Draining after `Ended`
 
-Subtitle and event channels are independent; after `Ended`, drain with
-`try_recv()` to catch stragglers before exiting (see
+The demuxer can reach end-of-stream before the last cue's display window
+ends (especially on text-only sources, where all packets are read quickly).
+Keep observing events for a short grace period after `Ended` so the scheduled
+cues still surface, then drain with `try_recv()` before exiting (see
 `examples/events_cli.rs`).

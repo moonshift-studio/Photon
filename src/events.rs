@@ -7,11 +7,19 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::{
     core::{MediaTime, StreamKind},
+    demuxer::StreamSelection,
     engine::PlaybackState,
     error::Result,
 };
 
 /// A decoded subtitle cue with its display window on the media timeline.
+///
+/// Cues are emitted when they become displayable: the runtime schedules
+/// decoded cues against the playback clock and publishes
+/// [`PlaybackEvent::SubtitleCue`] while a cue's window covers the current
+/// position, and [`PlaybackEvent::SubtitleCleared`] when no cue is
+/// displayable anymore. The latest displayable cue is also readable
+/// through [`crate::engine::EngineRuntime::active_subtitle`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
     /// Cue start position in microseconds.
@@ -19,11 +27,35 @@ pub struct SubtitleCue {
     /// Cue end position in microseconds.
     pub end_micros: i64,
     /// Text content. Text subtitles yield plain text; ASS/SSA cues yield the
-    /// raw dialogue line (formatting tags included).
+    /// dialogue text with inline formatting tags stripped. Bitmap subtitle
+    /// cues leave this empty and populate [`Self::bitmap`] instead.
     pub text: String,
+    /// Decoded image for bitmap subtitle streams (PGS, DVB, DVD subtitles),
+    /// when the cue carries images instead of text.
+    pub bitmap: Option<SubtitleBitmap>,
 }
 
 impl SubtitleCue {
+    /// Builds a text cue.
+    pub fn text(start_micros: i64, end_micros: i64, text: impl Into<String>) -> Self {
+        Self {
+            start_micros,
+            end_micros,
+            text: text.into(),
+            bitmap: None,
+        }
+    }
+
+    /// Builds a bitmap cue (`rgba` is tightly packed RGBA8, row-major).
+    pub fn bitmap(start_micros: i64, end_micros: i64, bitmap: SubtitleBitmap) -> Self {
+        Self {
+            start_micros,
+            end_micros,
+            text: String::new(),
+            bitmap: Some(bitmap),
+        }
+    }
+
     /// Cue start on the media timeline.
     pub fn start(&self) -> MediaTime {
         MediaTime::from_micros(self.start_micros)
@@ -33,6 +65,28 @@ impl SubtitleCue {
     pub fn end(&self) -> MediaTime {
         MediaTime::from_micros(self.end_micros)
     }
+
+    /// Whether the cue carries an image ([`Self::bitmap`]) rather than text.
+    pub fn is_bitmap(&self) -> bool {
+        self.bitmap.is_some()
+    }
+}
+
+/// A decoded bitmap subtitle image.
+///
+/// `rgba` holds tightly packed RGBA8 pixels, row-major, exactly
+/// `width * height * 4` bytes; `(x, y)` places the image inside the video
+/// frame in video pixel coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleBitmap {
+    /// Packed RGBA8 pixels, row-major.
+    pub rgba: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    /// Horizontal placement inside the video frame, in pixels.
+    pub x: u32,
+    /// Vertical placement inside the video frame, in pixels.
+    pub y: u32,
 }
 
 /// Metadata describing a successfully loaded media source.
@@ -162,6 +216,15 @@ pub enum PlaybackEvent {
         from: Option<usize>,
         to: usize,
     },
+    /// A runtime track (stream) switch was applied to the loaded source.
+    /// `from`/`to` carry the full per-kind selection before and after the
+    /// switch; kinds left at `None` in the request kept their previous
+    /// selection. Emitted by
+    /// [`crate::engine::EngineRuntime::switch_streams`].
+    TracksSwitched {
+        from: StreamSelection,
+        to: StreamSelection,
+    },
     /// The demuxer reached the end of the current source.
     Ended,
     /// A seek request finished applying (demux, decode, and output flushed).
@@ -174,8 +237,16 @@ pub enum PlaybackEvent {
         worker: &'static str,
         message: String,
     },
-    /// A subtitle cue became displayable for the current source.
+    /// A subtitle cue became displayable for the current source. Emitted at
+    /// the cue's display time (scheduled against the playback clock), so it
+    /// also fires when a seek lands inside a cue's window. Overlapping cues
+    /// each get their own event; the active cue is also readable through
+    /// [`crate::engine::EngineRuntime::active_subtitle`].
     SubtitleCue(SubtitleCue),
+    /// The displayable cue set became empty: the active cue's window ended
+    /// or a seek landed outside every cue. Sent after [`PlaybackEvent::SubtitleCue`]
+    /// notifications so consumers can clear whatever they rendered.
+    SubtitleCleared,
     /// Frame production stalled while playing (e.g. a slow or network source)
     /// and/or recovered. `buffering: true` marks the start of a stall.
     Buffering { buffering: bool },

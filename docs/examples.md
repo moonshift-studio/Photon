@@ -37,7 +37,7 @@ What it shows:
 - `runtime.subscribe()`
 - `runtime.load` / `set_volume` / `play`
 - Handling `SourceInfo`, `StateChanged`, `Seeked`, `LoadFailed`,
-  `WorkerError`, `SubtitleCue`, `Buffering`
+  `WorkerError`, `SubtitleCue`/`SubtitleCleared`, `Buffering`
 - Draining leftover events after `Ended`
 
 Use this as the template for a CLI, daemon, or test harness.

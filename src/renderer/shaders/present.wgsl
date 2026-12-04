@@ -19,6 +19,9 @@ struct Params {
     // [output_linear (0 = sRGB-encode for a UNORM target, 1 = leave linear for
     //  an *_SRGB target that encodes in hardware), 0, 0, 0].
     output: vec4<u32>,
+    // HDR tone-mapping source peak in cd/m2 (MaxCLL or mastering display
+    // peak from frame side data; 1000 fallback). Only x is used.
+    hdr_peak: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -47,7 +50,6 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VSOut {
     return out;
 }
 
-const HDR_SOURCE_PEAK_NITS: f32 = 1000.0;
 const TONE_MAP_TARGET_PEAK_NITS: f32 = 203.0;
 
 fn srgb_encode(linear_in: f32) -> f32 {
@@ -104,8 +106,8 @@ fn hlg_inverse_oetf(signal_in: f32) -> f32 {
     return (exp((e - c) / a) + b) / 12.0;
 }
 
-fn bt2390_luma_scale(luma_nits: f32) -> f32 {
-    let src_norm = pq_oetf(HDR_SOURCE_PEAK_NITS);
+fn bt2390_luma_scale(luma_nits: f32, source_peak: f32) -> f32 {
+    let src_norm = pq_oetf(source_peak);
     let max_lum = pq_oetf(TONE_MAP_TARGET_PEAK_NITS) / src_norm;
     let knee = 1.5 * max_lum - 0.5;
     let yp = pq_oetf(luma_nits) / src_norm;
@@ -122,9 +124,9 @@ fn bt2390_luma_scale(luma_nits: f32) -> f32 {
     return p / yp;
 }
 
-fn bt2390_tone_map(rgb_nits: vec3<f32>) -> vec3<f32> {
+fn bt2390_tone_map(rgb_nits: vec3<f32>, source_peak: f32) -> vec3<f32> {
     let luma = 0.2627 * rgb_nits.r + 0.6780 * rgb_nits.g + 0.0593 * rgb_nits.b;
-    let scale = bt2390_luma_scale(luma);
+    let scale = bt2390_luma_scale(luma, source_peak);
     return vec3<f32>(
         pq_eotf(pq_oetf(rgb_nits.r) * scale),
         pq_eotf(pq_oetf(rgb_nits.g) * scale),
@@ -155,6 +157,7 @@ fn hdr_color(y_sample: f32, u_sample: f32, v_sample: f32) -> vec3<f32> {
     let blue_signal = yf + 2.0 * (1.0 - kb) * cb;
 
     var rgb_nits: vec3<f32>;
+    let source_peak = max(params.hdr_peak.x, 1.0);
     if (params.flags.x == 1u) {
         // pq_eotf already returns cd/m2 (it includes the 10_000-nit scale).
         rgb_nits = vec3<f32>(
@@ -167,11 +170,11 @@ fn hdr_color(y_sample: f32, u_sample: f32, v_sample: f32) -> vec3<f32> {
         let gs = hlg_inverse_oetf(green_signal);
         let bs = hlg_inverse_oetf(blue_signal);
         let scene_luma = 0.2627 * rs + 0.6780 * gs + 0.0593 * bs;
-        let ootf_scale = pow(scene_luma, 0.2) * HDR_SOURCE_PEAK_NITS;
+        let ootf_scale = pow(scene_luma, 0.2) * source_peak;
         rgb_nits = vec3<f32>(rs, gs, bs) * ootf_scale;
     }
 
-    let toned = bt2390_tone_map(rgb_nits);
+    let toned = bt2390_tone_map(rgb_nits, source_peak);
     var linear_rgb = max(toned / TONE_MAP_TARGET_PEAK_NITS, vec3<f32>(0.0));
 
     if (params.flags.w == 1u) {

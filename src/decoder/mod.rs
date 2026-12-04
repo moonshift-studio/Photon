@@ -7,11 +7,12 @@ mod ffmpeg_backend;
 
 use crate::{
     core::{
-        Base, ColorRange, ColorSpace, ColorTransfer, HasBase, MediaTime, StreamKind,
+        Base, ColorRange, ColorSpace, ColorTransfer, HasBase, HdrMetadata, MediaTime, StreamKind,
         VideoPixelFormat,
     },
     demuxer::DemuxedPacket,
     error::{EngineError, Result},
+    events::SubtitleCue,
 };
 
 #[cfg(feature = "ffmpeg")]
@@ -19,6 +20,17 @@ pub use ffmpeg_backend::{
     FfmpegAudioDecoder, FfmpegAudioDecoderConfig, FfmpegSubtitleDecoder, FfmpegVideoDecoder,
     FfmpegVideoDecoderConfig,
 };
+
+/// One decoded subtitle cue, tagged with the source it belongs to.
+///
+/// The source tag lets the runtime's subtitle scheduler drop cues that were
+/// decoded for a source that has since been replaced (decode-time emission
+/// and scheduler resets are asynchronous and could otherwise interleave).
+#[derive(Debug, Clone)]
+pub struct DecodedSubtitleCue {
+    pub source_uri: Arc<str>,
+    pub cue: SubtitleCue,
+}
 
 #[derive(Debug, Default)]
 pub struct NoopSubtitleDecoder;
@@ -28,7 +40,7 @@ impl SubtitleDecoderWorker for NoopSubtitleDecoder {
         self: Box<Self>,
         packet_rx: Receiver<DemuxedPacket>,
         control_rx: Receiver<DecoderControl>,
-        _event_sink: crate::events::EventSink,
+        _cue_tx: Sender<DecodedSubtitleCue>,
     ) -> Result<()> {
         let _ = self;
 
@@ -101,6 +113,9 @@ pub struct DecodedVideoFrame {
     pub color_range: ColorRange,
     /// Transfer characteristic; `Hdr10`/`Hlg` mark HDR sources.
     pub color_transfer: ColorTransfer,
+    /// HDR mastering metadata (MaxCLL/MaxFALL, mastering display peak) from
+    /// frame side data; `None` when the source carries none.
+    pub hdr_metadata: Option<HdrMetadata>,
     /// Pixel aspect ratio as `(numerator, denominator)`; `(1, 1)` when square.
     pub sample_aspect_ratio: (u32, u32),
     pub planes: VideoPlanes,
@@ -133,6 +148,7 @@ impl DecodedVideoFrame {
             color_space,
             color_range,
             color_transfer,
+            hdr_metadata: None,
             sample_aspect_ratio,
             planes,
         }
@@ -251,14 +267,14 @@ pub trait AudioDecoderWorker: Send + 'static {
     ) -> Result<()>;
 }
 
-/// Worker that decodes subtitle packets into text cues, publishing them via
-/// the runtime's event sink.
+/// Worker that decodes subtitle packets into cues and forwards them to the
+/// runtime's scheduler, which publishes them to subscribers at display time.
 pub trait SubtitleDecoderWorker: Send + 'static {
     fn run(
         self: Box<Self>,
         packet_rx: Receiver<DemuxedPacket>,
         control_rx: Receiver<DecoderControl>,
-        event_sink: crate::events::EventSink,
+        cue_tx: Sender<DecodedSubtitleCue>,
     ) -> Result<()>;
 }
 

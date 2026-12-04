@@ -10,7 +10,10 @@ mod vulkan_present;
 mod convert;
 
 use crate::{
-    core::{Base, ColorRange, ColorSpace, ColorTransfer, HasBase, MediaTime, VideoPixelFormat},
+    core::{
+        Base, ColorRange, ColorSpace, ColorTransfer, HasBase, HdrMetadata, MediaTime,
+        VideoPixelFormat,
+    },
     decoder::{DecodedVideoFrame, VideoPlanes},
     error::{EngineError, Result},
 };
@@ -43,6 +46,9 @@ pub struct RenderFrame {
     pub color_range: ColorRange,
     /// Transfer characteristic; `Hdr10`/`Hlg` mark HDR sources.
     pub color_transfer: ColorTransfer,
+    /// HDR mastering metadata (MaxCLL/MaxFALL, mastering peak) from frame
+    /// side data; `None` when the source carries none.
+    pub hdr_metadata: Option<HdrMetadata>,
     /// Pixel aspect ratio as `(numerator, denominator)`; `(1, 1)` when square.
     /// Presenters letterbox by display aspect ratio, not raw pixel dims.
     pub sample_aspect_ratio: (u32, u32),
@@ -67,6 +73,7 @@ impl From<DecodedVideoFrame> for RenderFrame {
             color_space: frame.color_space,
             color_range: frame.color_range,
             color_transfer: frame.color_transfer,
+            hdr_metadata: frame.hdr_metadata,
             sample_aspect_ratio: frame.sample_aspect_ratio,
             planes: frame.planes,
         }

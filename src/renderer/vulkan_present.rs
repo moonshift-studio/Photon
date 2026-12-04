@@ -4,7 +4,7 @@ use ash::{Device, Entry, Instance, vk};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    core::{ColorRange, ColorSpace, ColorTransfer},
+    core::{ColorRange, ColorSpace, ColorTransfer, DEFAULT_HDR_SOURCE_PEAK_NITS},
     decoder::VideoPlane,
     error::{EngineError, Result},
     renderer::RenderFrame,
@@ -18,6 +18,7 @@ const PRESENT_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/presen
 const PRESENT_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_frag.spv"));
 
 /// Size of the shader push-constant block. Keep in sync with `present.wgsl`.
+/// Eight 16-byte rows: 128 bytes, the guaranteed push-constant minimum.
 const PRESENT_PARAMS_SIZE: u32 = mem::size_of::<PresentParams>() as u32;
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +46,9 @@ struct SwapchainResources {
     format: vk::Format,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
+    /// `true` when swapchain images support `COLOR_ATTACHMENT` and are
+    /// rendered into directly; `false` selects the offscreen + copy path.
+    supports_color_attachment: bool,
 }
 
 #[repr(C)]
@@ -57,6 +61,7 @@ struct PresentParams {
     hdr_coeffs: [f32; 4],
     flags: [u32; 4],
     output: [u32; 4],
+    hdr_peak: [f32; 4],
 }
 
 impl Default for PresentParams {
@@ -69,6 +74,7 @@ impl Default for PresentParams {
             hdr_coeffs: [0.2126, 0.7152, 0.0722, 0.0],
             flags: [0, 0, 0, 0],
             output: [0, 0, 0, 0],
+            hdr_peak: [DEFAULT_HDR_SOURCE_PEAK_NITS as f32, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -119,8 +125,10 @@ pub struct VulkanPresentRenderer {
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
     device: Device,
-    queue: vk::Queue,
-    queue_family_index: u32,
+    graphics_queue: vk::Queue,
+    present_queue: vk::Queue,
+    graphics_family_index: u32,
+    present_family_index: u32,
     swapchain_loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
     swapchain_format: vk::Format,
@@ -130,6 +138,16 @@ pub struct VulkanPresentRenderer {
     framebuffers: Vec<vk::Framebuffer>,
     render_pass: vk::RenderPass,
     render_pass_format: vk::Format,
+    render_pass_final_layout: vk::ImageLayout,
+    /// `true` when swapchain images are rendered into directly
+    /// (`COLOR_ATTACHMENT` usage); `false` renders offscreen and copies into
+    /// the swapchain (`TRANSFER_DST` usage).
+    render_directly: bool,
+    /// Earliest pipeline stage that touches the swapchain image each frame.
+    swapchain_wait_stage: vk::PipelineStageFlags,
+    /// Full-extent render targets backing the offscreen + copy path (one per
+    /// swapchain image); empty on the direct path.
+    offscreen_targets: Vec<PlaneImage>,
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     pipeline_layout: vk::PipelineLayout,
@@ -148,8 +166,13 @@ impl VulkanPresentRenderer {
     ///
     /// YUV420p/NV12 frames are uploaded as GPU textures and converted in a
     /// fragment shader (including HDR tone mapping), then presented directly
-    /// through a swapchain render pass. All Vulkan calls happen on the calling
-    /// thread; keep the window alive as long as the renderer.
+    /// through a swapchain render pass. Devices whose graphics and present
+    /// queues live in different families are supported (the swapchain is
+    /// created in concurrent sharing mode); when swapchain images do not
+    /// support `COLOR_ATTACHMENT` usage, frames are rendered into an
+    /// offscreen target and copied into the swapchain. All Vulkan calls
+    /// happen on the calling thread; keep the window alive as long as the
+    /// renderer.
     pub fn new(window: &impl HasWindowHandle, config: VulkanPresentConfig) -> Result<Self> {
         let entry = unsafe {
             Entry::load().map_err(|err| backend_error(format!("failed to load Vulkan: {err}")))?
@@ -221,7 +244,7 @@ impl VulkanPresentRenderer {
                 }
             };
 
-        let (physical_device, queue_family_index) =
+        let (physical_device, graphics_family_index, present_family_index) =
             match pick_physical_device(&instance, &surface_loader, surface) {
                 Ok(picked) => picked,
                 Err(err) => {
@@ -233,13 +256,25 @@ impl VulkanPresentRenderer {
                 }
             };
 
-        let priorities = [1.0_f32];
-        let queue_info = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&priorities);
+        // One queue per distinct family; a single family that both renders
+        // and presents is the common (and preferred) case.
+        let mut family_indices = vec![graphics_family_index];
+        if present_family_index != graphics_family_index {
+            family_indices.push(present_family_index);
+        }
+        let queue_priorities = vec![vec![1.0_f32]; family_indices.len()];
+        let queue_infos: Vec<vk::DeviceQueueCreateInfo> = family_indices
+            .iter()
+            .zip(&queue_priorities)
+            .map(|(&family_index, priorities)| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family_index)
+                    .queue_priorities(priorities)
+            })
+            .collect();
         let device_extension_names = [ash::khr::swapchain::NAME.as_ptr()];
         let device_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(std::slice::from_ref(&queue_info))
+            .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_extension_names);
 
         let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
@@ -252,7 +287,12 @@ impl VulkanPresentRenderer {
                 return Err(vk_error("create Vulkan device", err));
             }
         };
-        let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
+        let graphics_queue = unsafe { device.get_device_queue(graphics_family_index, 0) };
+        let present_queue = if present_family_index == graphics_family_index {
+            graphics_queue
+        } else {
+            unsafe { device.get_device_queue(present_family_index, 0) }
+        };
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
 
         let mut renderer = Self {
@@ -262,8 +302,10 @@ impl VulkanPresentRenderer {
             surface,
             physical_device,
             device,
-            queue,
-            queue_family_index,
+            graphics_queue,
+            present_queue,
+            graphics_family_index,
+            present_family_index,
             swapchain_loader,
             swapchain: vk::SwapchainKHR::null(),
             swapchain_format: vk::Format::B8G8R8A8_UNORM,
@@ -276,6 +318,10 @@ impl VulkanPresentRenderer {
             framebuffers: Vec::new(),
             render_pass: vk::RenderPass::null(),
             render_pass_format: vk::Format::UNDEFINED,
+            render_pass_final_layout: vk::ImageLayout::UNDEFINED,
+            render_directly: true,
+            swapchain_wait_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            offscreen_targets: Vec::new(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             pipeline_layout: vk::PipelineLayout::null(),
@@ -341,6 +387,8 @@ impl VulkanPresentRenderer {
             old_swapchain,
             requested,
             self.config.vsync,
+            self.graphics_family_index,
+            self.present_family_index,
         )?;
 
         if old_swapchain != vk::SwapchainKHR::null() {
@@ -348,25 +396,36 @@ impl VulkanPresentRenderer {
         }
 
         self.destroy_render_targets();
+        self.destroy_offscreen_targets();
 
         self.swapchain = resources.swapchain;
         self.swapchain_format = resources.format;
         self.extent = resources.extent;
         self.images = resources.images;
+        self.render_directly = resources.supports_color_attachment;
+
+        let final_layout = if self.render_directly {
+            vk::ImageLayout::PRESENT_SRC_KHR
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        self.swapchain_wait_stage = if self.render_directly {
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        } else {
+            vk::PipelineStageFlags::TRANSFER
+        };
 
         if self.render_pass == vk::RenderPass::null()
             || self.render_pass_format != self.swapchain_format
+            || self.render_pass_final_layout != final_layout
         {
             if self.render_pass != vk::RenderPass::null() {
                 unsafe { self.device.destroy_render_pass(self.render_pass, None) };
                 self.render_pass = vk::RenderPass::null();
             }
-            self.render_pass = create_render_pass(
-                &self.device,
-                self.swapchain_format,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-            )?;
+            self.render_pass = create_render_pass(&self.device, self.swapchain_format, final_layout)?;
             self.render_pass_format = self.swapchain_format;
+            self.render_pass_final_layout = final_layout;
 
             // The pipeline is compatible across render passes with identical
             // attachment formats, but a format change needs a new pipeline.
@@ -375,6 +434,10 @@ impl VulkanPresentRenderer {
                 self.pipeline = vk::Pipeline::null();
                 self.create_pipeline()?;
             }
+        }
+
+        if !self.render_directly {
+            self.create_offscreen_targets()?;
         }
 
         self.create_framebuffers()?;
@@ -391,13 +454,39 @@ impl VulkanPresentRenderer {
         Ok(())
     }
 
+    /// Full-extent render targets for the offscreen + copy path, one per
+    /// swapchain image so concurrently in-flight frames never share one.
+    fn create_offscreen_targets(&mut self) -> Result<()> {
+        self.offscreen_targets = (0..self.images.len())
+            .map(|_| {
+                create_plane_image(
+                    &self.instance,
+                    &self.device,
+                    self.physical_device,
+                    self.swapchain_format,
+                    self.extent,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(())
+    }
+
+    fn destroy_offscreen_targets(&mut self) {
+        for target in self.offscreen_targets.drain(..) {
+            destroy_plane_image(&self.device, target);
+        }
+    }
+
     fn create_framebuffers(&mut self) -> Result<()> {
         let (views, framebuffers) = create_framebuffers(
             &self.device,
             self.render_pass,
             &self.images,
+            &self.offscreen_targets,
             self.extent,
             self.swapchain_format,
+            self.render_directly,
         )?;
         self.image_views = views;
         self.framebuffers = framebuffers;
@@ -469,7 +558,7 @@ impl VulkanPresentRenderer {
 
     fn create_command_resources(&mut self) -> Result<()> {
         let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.queue_family_index)
+            .queue_family_index(self.graphics_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         self.command_pool = unsafe { self.device.create_command_pool(&pool_info, None) }
             .map_err(|err| vk_error("create command pool", err))?;
@@ -827,6 +916,85 @@ impl VulkanPresentRenderer {
             self.device.cmd_draw(command_buffer, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(command_buffer);
 
+            if !self.render_directly {
+                // The render pass wrote a full-extent offscreen target;
+                // copy it into the swapchain image and hand the image back
+                // to the presentation engine.
+                let Some(target) = self.offscreen_targets.get(image_index as usize) else {
+                    return Err(backend_error(
+                        "offscreen render target missing for acquired swapchain image"
+                            .to_string(),
+                    ));
+                };
+
+                let to_copy_dst = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.images[image_index as usize])
+                    .subresource_range(color_subresource_range())
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_copy_dst,
+                );
+
+                let region = vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_offset(vk::Offset3D::default())
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_offset(vk::Offset3D::default())
+                    .extent(vk::Extent3D {
+                        width: self.extent.width,
+                        height: self.extent.height,
+                        depth: 1,
+                    });
+                self.device.cmd_copy_image(
+                    command_buffer,
+                    target.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.images[image_index as usize],
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+
+                let to_present = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.images[image_index as usize])
+                    .subresource_range(color_subresource_range())
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::empty())];
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_present,
+                );
+            }
+
             self.device
                 .end_command_buffer(command_buffer)
                 .map_err(|err| vk_error("end command buffer", err))?;
@@ -879,7 +1047,7 @@ impl VulkanPresentRenderer {
         self.record_frame(slot_index, image_index, frame, &uploads)?;
 
         let wait_semaphores = [self.slots[slot_index].image_available];
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let wait_stages = [self.swapchain_wait_stage];
         let signal_semaphores = [self.render_finished[image_index as usize]];
         let command_buffers = [self.slots[slot_index].command_buffer];
         let submit_info = vk::SubmitInfo::default()
@@ -891,7 +1059,7 @@ impl VulkanPresentRenderer {
         unsafe {
             self.device
                 .queue_submit(
-                    self.queue,
+                    self.graphics_queue,
                     &[submit_info],
                     self.slots[slot_index].fence,
                 )
@@ -905,10 +1073,8 @@ impl VulkanPresentRenderer {
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
-        let present_result = unsafe {
-            self.swapchain_loader
-                .queue_present(self.queue, &present_info)
-        };
+        let present_result =
+            unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
 
         match present_result {
             Ok(_) => {}
@@ -990,6 +1156,7 @@ impl Drop for VulkanPresentRenderer {
             }
 
             self.destroy_render_targets();
+            self.destroy_offscreen_targets();
 
             for slot in self.slots.iter() {
                 if slot.image_available != vk::Semaphore::null() {
@@ -1095,6 +1262,13 @@ fn present_params(
     };
     let gamut2020 = u32::from(frame.color_space == ColorSpace::Bt2020);
 
+    // Tone-mapping source peak: the source's declared MaxCLL or mastering
+    // display peak, falling back to the 1000 cd/m2 default.
+    let source_peak = frame
+        .hdr_metadata
+        .map(|metadata| metadata.source_peak_or(DEFAULT_HDR_SOURCE_PEAK_NITS))
+        .unwrap_or(DEFAULT_HDR_SOURCE_PEAK_NITS) as f32;
+
     PresentParams {
         row_r: [y_scale, 0.0, rv, y_offset],
         row_g: [y_scale, -gu, -gv, y_offset],
@@ -1103,6 +1277,7 @@ fn present_params(
         hdr_coeffs: [kr, kg, kb, 0.0],
         flags: [transfer, tone_mode, format, gamut2020],
         output: [u32::from(linear_output), 0, 0, 0],
+        hdr_peak: [source_peak, 0.0, 0.0, 0.0],
     }
 }
 
@@ -1460,41 +1635,62 @@ fn create_framebuffers(
     device: &Device,
     render_pass: vk::RenderPass,
     images: &[vk::Image],
+    offscreen_targets: &[PlaneImage],
     extent: vk::Extent2D,
     format: vk::Format,
+    render_directly: bool,
 ) -> Result<(Vec<vk::ImageView>, Vec<vk::Framebuffer>)> {
     let mut views = Vec::with_capacity(images.len());
     let mut framebuffers = Vec::with_capacity(images.len());
 
-    for &image in images {
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(color_subresource_range());
-        let view = match unsafe { device.create_image_view(&view_info, None) } {
-            Ok(view) => view,
-            Err(err) => {
+    for (index, &image) in images.iter().enumerate() {
+        // On the direct path each swapchain image gets its own view; on the
+        // offscreen path the framebuffer attaches the matching offscreen
+        // target (whose view outlives the framebuffer).
+        let (attachment, owned_view) = if render_directly {
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(color_subresource_range());
+            match unsafe { device.create_image_view(&view_info, None) } {
+                Ok(view) => (view, Some(view)),
+                Err(err) => {
+                    for view in views.drain(..) {
+                        unsafe { device.destroy_image_view(view, None) };
+                    }
+                    return Err(vk_error("create swapchain image view", err));
+                }
+            }
+        } else {
+            let Some(target) = offscreen_targets.get(index) else {
                 for view in views.drain(..) {
                     unsafe { device.destroy_image_view(view, None) };
                 }
-                return Err(vk_error("create swapchain image view", err));
-            }
+                return Err(backend_error(
+                    "offscreen render target missing for framebuffer".to_string(),
+                ));
+            };
+            (target.view, None)
         };
 
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
-            .attachments(std::slice::from_ref(&view))
+            .attachments(std::slice::from_ref(&attachment))
             .width(extent.width)
             .height(extent.height)
             .layers(1);
         match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
             Ok(framebuffer) => {
-                views.push(view);
+                if let Some(view) = owned_view {
+                    views.push(view);
+                }
                 framebuffers.push(framebuffer);
             }
             Err(err) => {
-                unsafe { device.destroy_image_view(view, None) };
+                if let Some(view) = owned_view {
+                    unsafe { device.destroy_image_view(view, None) };
+                }
                 for view in views.drain(..) {
                     unsafe { device.destroy_image_view(view, None) };
                 }
@@ -1666,15 +1862,19 @@ fn create_staging_buffer(
     Ok((buffer, memory, mapped, size))
 }
 
+/// Picks a device and the queue families to use. A family that both renders
+/// and presents is preferred; otherwise the first graphics family is paired
+/// with the first present-capable family (possibly on different devices).
 fn pick_physical_device(
     instance: &Instance,
     surface_loader: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
-) -> Result<(vk::PhysicalDevice, u32)> {
+) -> Result<(vk::PhysicalDevice, u32, u32)> {
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(|err| vk_error("enumerate physical devices", err))?;
 
-    let mut best: Option<(vk::PhysicalDevice, u32, u32)> = None;
+    let mut best_combined: Option<(vk::PhysicalDevice, u32, u32)> = None;
+    let mut best_split: Option<(vk::PhysicalDevice, u32, u32, u32)> = None;
 
     for device in devices {
         if !device_supports_extension(instance, device, ash::khr::swapchain::NAME) {
@@ -1685,44 +1885,63 @@ fn pick_physical_device(
         let queue_families =
             unsafe { instance.get_physical_device_queue_family_properties(device) };
 
+        let mut combined: Option<u32> = None;
+        let mut graphics_family: Option<u32> = None;
+        let mut present_family: Option<u32> = None;
         for (index, family) in queue_families.iter().enumerate() {
-            if !family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
-                continue;
-            }
-
+            let index = index as u32;
             let present_supported = unsafe {
-                surface_loader.get_physical_device_surface_support(device, index as u32, surface)
+                surface_loader.get_physical_device_surface_support(device, index, surface)
             }
             .unwrap_or(false);
 
-            if !present_supported {
-                continue;
+            if family.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                if graphics_family.is_none() {
+                    graphics_family = Some(index);
+                }
+                if present_supported && combined.is_none() {
+                    combined = Some(index);
+                }
             }
+            if present_supported && present_family.is_none() {
+                present_family = Some(index);
+            }
+        }
 
-            let score = match properties.device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                _ => 0,
-            };
+        let score = match properties.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+            _ => 0,
+        };
 
-            let replace = best
+        if let Some(family) = combined {
+            let replace = best_combined
                 .map(|(_, _, best_score)| score > best_score)
                 .unwrap_or(true);
             if replace {
-                best = Some((device, index as u32, score));
+                best_combined = Some((device, family, score));
             }
-            break;
+        } else if let (Some(graphics), Some(present)) = (graphics_family, present_family) {
+            let replace = best_split
+                .map(|(_, _, _, best_score)| score > best_score)
+                .unwrap_or(true);
+            if replace {
+                best_split = Some((device, graphics, present, score));
+            }
         }
     }
 
-    let Some((device, queue_family_index, _)) = best else {
-        return Err(backend_error(
-            "no Vulkan device with graphics and present support was found".to_string(),
-        ));
-    };
+    if let Some((device, family, _)) = best_combined {
+        return Ok((device, family, family));
+    }
+    if let Some((device, graphics, present, _)) = best_split {
+        return Ok((device, graphics, present));
+    }
 
-    Ok((device, queue_family_index))
+    Err(backend_error(
+        "no Vulkan device with graphics and present support was found".to_string(),
+    ))
 }
 
 fn device_supports_extension(
@@ -1742,6 +1961,7 @@ fn device_supports_extension(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_swapchain(
     surface_loader: &ash::khr::surface::Instance,
     swapchain_loader: &ash::khr::swapchain::Device,
@@ -1750,6 +1970,8 @@ fn create_swapchain(
     old_swapchain: vk::SwapchainKHR,
     requested_extent: vk::Extent2D,
     vsync: bool,
+    graphics_family_index: u32,
+    present_family_index: u32,
 ) -> Result<SwapchainResources> {
     let capabilities = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
@@ -1769,18 +1991,42 @@ fn create_swapchain(
         ));
     }
 
+    // Render directly when the swapchain images can be color attachments;
+    // otherwise copy from an offscreen render target into the transfer-dst
+    // swapchain image.
+    let (usage, supports_color_attachment) =
+        if capabilities
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        {
+            (vk::ImageUsageFlags::COLOR_ATTACHMENT, true)
+        } else if capabilities
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_DST)
+        {
+            (vk::ImageUsageFlags::TRANSFER_DST, false)
+        } else {
+            return Err(backend_error(
+                "swapchain images support neither COLOR_ATTACHMENT nor TRANSFER_DST usage"
+                    .to_string(),
+            ));
+        };
+
     let format = choose_surface_format(&formats);
     let present_mode = choose_present_mode(&present_modes, vsync);
     let extent = choose_extent(&capabilities, requested_extent);
 
-    if !capabilities
-        .supported_usage_flags
-        .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-    {
-        return Err(backend_error(
-            "swapchain images do not support COLOR_ATTACHMENT usage".to_string(),
-        ));
-    }
+    // Concurrent sharing lets the presentation engine and the graphics queue
+    // own the images together when they live in different families.
+    let (sharing_mode, queue_family_indices): (vk::SharingMode, Vec<u32>) =
+        if graphics_family_index != present_family_index {
+            (
+                vk::SharingMode::CONCURRENT,
+                vec![graphics_family_index, present_family_index],
+            )
+        } else {
+            (vk::SharingMode::EXCLUSIVE, Vec::new())
+        };
 
     let mut min_image_count = capabilities.min_image_count.saturating_add(1);
     if capabilities.max_image_count > 0 {
@@ -1796,8 +2042,9 @@ fn create_swapchain(
         .image_color_space(format.color_space)
         .image_extent(extent)
         .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .image_usage(usage)
+        .queue_family_indices(&queue_family_indices)
+        .image_sharing_mode(sharing_mode)
         .pre_transform(capabilities.current_transform)
         .composite_alpha(composite_alpha)
         .present_mode(present_mode)
@@ -1814,22 +2061,26 @@ fn create_swapchain(
         format: format.format,
         extent,
         images,
+        supports_color_attachment,
     })
 }
 
+/// Prefers `*_SRGB` targets so the hardware performs the sRGB encode once and
+/// the shader can output linear values; UNORM targets are still supported and
+/// get the encode from the shader.
 fn choose_surface_format(formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR {
     if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
         return vk::SurfaceFormatKHR {
-            format: vk::Format::B8G8R8A8_UNORM,
+            format: vk::Format::B8G8R8A8_SRGB,
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
         };
     }
 
     let preferred = [
-        vk::Format::B8G8R8A8_UNORM,
-        vk::Format::R8G8B8A8_UNORM,
         vk::Format::B8G8R8A8_SRGB,
         vk::Format::R8G8B8A8_SRGB,
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
     ];
 
     for candidate in preferred {
@@ -1944,7 +2195,7 @@ fn backend_error(message: String) -> EngineError {
 mod tests {
     use super::*;
     use crate::core::{
-        Base, ColorRange, ColorSpace, ColorTransfer, MediaTime, VideoPixelFormat,
+        Base, ColorRange, ColorSpace, ColorTransfer, HdrMetadata, MediaTime, VideoPixelFormat,
     };
     use crate::decoder::{VideoPlane, VideoPlanes};
 
@@ -2043,6 +2294,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             color_transfer: ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(y, 8),
@@ -2506,6 +2758,7 @@ mod tests {
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Limited,
             color_transfer: ColorTransfer::Sdr,
+            hdr_metadata: None,
             sample_aspect_ratio: (1, 1),
             planes: VideoPlanes::Yuv420p {
                 y: VideoPlane::from_bytes(vec![y_value; 8 * 8], 8),
@@ -2513,5 +2766,61 @@ mod tests {
                 v: VideoPlane::from_bytes(vec![128; 4 * 4], 4),
             },
         }
+    }
+
+    fn hdr_gray_frame(y_value: u8, hdr_metadata: Option<HdrMetadata>) -> RenderFrame {
+        RenderFrame {
+            base: Base::new(),
+            pts: MediaTime::ZERO,
+            duration: None,
+            width: 8,
+            height: 8,
+            pixel_format: VideoPixelFormat::Yuv420p,
+            color_space: ColorSpace::Bt2020,
+            color_range: ColorRange::Limited,
+            color_transfer: ColorTransfer::Hdr10,
+            hdr_metadata,
+            sample_aspect_ratio: (1, 1),
+            planes: VideoPlanes::Yuv420p {
+                y: VideoPlane::from_bytes(vec![y_value; 8 * 8], 8),
+                u: VideoPlane::from_bytes(vec![128; 4 * 4], 4),
+                v: VideoPlane::from_bytes(vec![128; 4 * 4], 4),
+            },
+        }
+    }
+
+    #[test]
+    fn gpu_hdr_source_peak_reaches_shader() {
+        let baseline = hdr_gray_frame(128, None);
+        let declared = hdr_gray_frame(
+            128,
+            Some(HdrMetadata {
+                max_cll: Some(4000.0),
+                ..HdrMetadata::default()
+            }),
+        );
+
+        let Some(default_peak) = render_offscreen_frame(&baseline, vk::Format::B8G8R8A8_UNORM)
+        else {
+            eprintln!("skipping GPU test: no Vulkan device available");
+            return;
+        };
+        let Some(declared_peak) = render_offscreen_frame(&declared, vk::Format::B8G8R8A8_UNORM)
+        else {
+            eprintln!("skipping GPU test: no Vulkan device available");
+            return;
+        };
+
+        let default_pixel = pixel(&default_peak, 8, 3, 3);
+        let declared_pixel = pixel(&declared_peak, 8, 3, 3);
+        // PQ decoding is peak-independent, so both runs feed the shader the
+        // same absolute luma; the declared 4000-nit MaxCLL must compress it
+        // measurably darker than the 1000-nit fallback.
+        assert!(
+            declared_pixel.0 + 8 < default_pixel.0,
+            "declared peak should tone-map mid-gray darker: default={default_pixel:?} declared={declared_pixel:?}"
+        );
+        assert_eq!(declared_pixel.1, declared_pixel.0, "gray stays neutral");
+        assert_eq!(declared_pixel.2, declared_pixel.0, "gray stays neutral");
     }
 }

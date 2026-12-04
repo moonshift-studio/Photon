@@ -35,17 +35,28 @@ fn main() -> anyhow::Result<()> {
     runtime.play()?;
 
     // Observe events for at most 30 seconds, reporting position once per
-    // second, until the source ends.
+    // second. After end-of-stream, keep watching for up to two seconds of
+    // silence: subtitle cues are scheduled against the playback clock, so a
+    // source with remaining cue windows can still surface displayable cues
+    // (the demuxer reaches EOF long before the last cue ends on text-only
+    // files).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut last_report = std::time::Instant::now();
+    let mut ended_at: Option<std::time::Instant> = None;
 
     while std::time::Instant::now() < deadline {
+        let grace_elapsed = ended_at
+            .is_some_and(|ended| ended.elapsed() >= std::time::Duration::from_secs(2));
+        if grace_elapsed {
+            break;
+        }
+
         let wait = std::time::Duration::from_millis(200);
         match events.recv_timeout(wait) {
             Ok(PlaybackEvent::SourceInfo(info)) => print_source_info(&info),
             Ok(PlaybackEvent::Ended) => {
                 println!("[event] Ended");
-                break;
+                ended_at.get_or_insert_with(std::time::Instant::now);
             }
             Ok(PlaybackEvent::StateChanged { from, to }) => {
                 println!("[event] StateChanged {:?} -> {:?}", from, to);
@@ -56,6 +67,9 @@ fn main() -> anyhow::Result<()> {
             Ok(PlaybackEvent::VariantSwitched { from, to }) => {
                 println!("[event] VariantSwitched {from:?} -> {to}");
             }
+            Ok(PlaybackEvent::TracksSwitched { from, to }) => {
+                println!("[event] TracksSwitched {from:?} -> {to:?}");
+            }
             Ok(PlaybackEvent::LoadFailed { source, message }) => {
                 println!("[event] LoadFailed '{source}': {message}");
             }
@@ -63,12 +77,10 @@ fn main() -> anyhow::Result<()> {
                 println!("[event] WorkerError '{worker}': {message}");
             }
             Ok(PlaybackEvent::SubtitleCue(cue)) => {
-                println!(
-                    "[subtitle] {}-{}ms: {}",
-                    cue.start_micros / 1000,
-                    cue.end_micros / 1000,
-                    cue.text.replace('\n', " | ")
-                );
+                println!("[subtitle] {}-{}ms: {}", cue.start_micros / 1000, cue.end_micros / 1000, describe_cue(&cue));
+            }
+            Ok(PlaybackEvent::SubtitleCleared) => {
+                println!("[subtitle] cleared");
             }
             Ok(PlaybackEvent::Buffering { buffering }) => {
                 println!(
@@ -94,20 +106,28 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Cue and end-of-stream events arrive on independent channels; drain any
-    // stragglers after Ended before exiting.
+    // stragglers before exiting.
     while let Ok(event) = events.try_recv() {
         if let PlaybackEvent::SubtitleCue(cue) = event {
-            println!(
-                "[subtitle] {}-{}ms: {}",
-                cue.start_micros / 1000,
-                cue.end_micros / 1000,
-                cue.text.replace('\n', " | ")
-            );
+            println!("[subtitle] {}-{}ms: {}", cue.start_micros / 1000, cue.end_micros / 1000, describe_cue(&cue));
         }
     }
 
     runtime.shutdown()?;
     Ok(())
+}
+
+/// One-line human-readable rendering of a cue for the event stream.
+#[cfg(all(feature = "ffmpeg", feature = "audio"))]
+fn describe_cue(cue: &media_playback_engine::events::SubtitleCue) -> String {
+    if let Some(bitmap) = &cue.bitmap {
+        format!(
+            "[bitmap {}x{} @{}x{}]",
+            bitmap.width, bitmap.height, bitmap.x, bitmap.y
+        )
+    } else {
+        cue.text.replace('\n', " | ")
+    }
 }
 
 #[cfg(all(feature = "ffmpeg", feature = "audio"))]
