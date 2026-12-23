@@ -1427,7 +1427,9 @@ impl EngineControl {
                 slot.clone().unwrap_or_else(|| MediaSource::new(info.source_uri.clone()))
             })
             .unwrap_or_else(|_| MediaSource::new(info.source_uri.clone()));
-        source.uri = info.source_uri.clone();
+        // Keep the cloned source's original URI (with its query string) and
+        // transport options: the sanitized `info.source_uri` cannot re-open
+        // credentialed remote streams.
         source.stream_selection.video = Some(variant.stream_index);
 
         let was_playing = self.playback_state() == PlaybackState::Playing;
@@ -1522,7 +1524,10 @@ impl EngineControl {
         }
 
         let mut source = current.clone();
-        source.uri = info.source_uri.clone();
+        // Keep the source's original URI and options: the sanitized
+        // `info.source_uri` drops the query string, which remote streams need
+        // to re-open (a Jellyfin direct play URL loses `static=true` and
+        // `mediaSourceId` without it and the reload serves different bytes).
         source.stream_selection = merged;
 
         let was_playing = self.playback_state() == PlaybackState::Playing;
