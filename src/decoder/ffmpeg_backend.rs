@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use ffmpeg_next as ffmpeg;
 
 use crate::{
@@ -101,7 +101,7 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
         control_rx: Receiver<DecoderControl>,
         frame_tx: Sender<DecodedVideoFrame>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, VideoStreamDecoderState> = HashMap::new();
@@ -176,10 +176,10 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                     }
                 }
                 stream_decoders.clear();
-                match outcome {
-                    DecodeOutcome::Continue | DecodeOutcome::Flushed => continue,
-                    DecodeOutcome::Shutdown => return Ok(()),
+                if outcome.finish(&mut stream_decoders, &mut current_options) {
+                    return Ok(());
                 }
+                continue;
             }
 
             if packet.stream_kind != StreamKind::Video {
@@ -222,19 +222,16 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                         // which minimal FFmpeg builds disable). Decode the
                         // packet payload with the `image` crate instead of
                         // dropping the frame.
-                        match try_decode_still_image(
+                        if let Some(outcome) = try_decode_still_image(
                             &packet,
                             &frame_tx,
                             &control_rx,
                             &mut min_seek_epoch,
                         )? {
-                            Some(DecodeOutcome::Continue) => continue,
-                            Some(DecodeOutcome::Flushed) => {
-                                stream_decoders.clear();
-                                continue;
+                            if outcome.finish(&mut stream_decoders, &mut current_options) {
+                                return Ok(());
                             }
-                            Some(DecodeOutcome::Shutdown) => return Ok(()),
-                            None => {}
+                            continue;
                         }
                         decode_errors.report(&format!(
                             "video decoder open failed for stream {} in '{}' (retrying): {err}",
@@ -257,9 +254,11 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                 &mut min_seek_epoch,
                 self.config.convert_to_yuv420p,
             ) {
-                Ok(DecodeOutcome::Continue) => {}
-                Ok(DecodeOutcome::Flushed) => stream_decoders.clear(),
-                Ok(DecodeOutcome::Shutdown) => return Ok(()),
+                Ok(outcome) => {
+                    if outcome.finish(&mut stream_decoders, &mut current_options) {
+                        return Ok(());
+                    }
+                }
                 // A consumer disappearing means the pipeline is shutting
                 // down; every other per-packet error is recoverable. Decoders
                 // resync at the next keyframe, so keep draining instead of
@@ -283,8 +282,29 @@ enum DecodeOutcome {
     Continue,
     /// A flush control arrived mid-decode; contexts must be cleared.
     Flushed,
+    /// A source switch while busy must preserve the new transport options.
+    SourceChanged(Arc<SourceOptions>),
     /// Shutdown control arrived; the worker must exit.
     Shutdown,
+}
+
+impl DecodeOutcome {
+    /// Apply the command once the borrow of the active decoder has ended.
+    /// Returns true if the worker should stop.
+    fn finish<D>(
+        self,
+        decoders: &mut HashMap<DecoderKey, D>,
+        options: &mut Arc<SourceOptions>,
+    ) -> bool {
+        match self {
+            Self::Continue => return false,
+            Self::Flushed => {}
+            Self::SourceChanged(next) => *options = next,
+            Self::Shutdown => return true,
+        }
+        decoders.clear();
+        false
+    }
 }
 
 /// Result of one non-blocking control poll at a decoder stall point.
@@ -301,23 +321,7 @@ fn poll_control(
     min_seek_epoch: &mut u64,
 ) -> Result<ControlPoll> {
     match control_rx.try_recv() {
-        Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => {
-            Ok(ControlPoll::Outcome(DecodeOutcome::Flushed))
-        }
-        // Epoch updates only affect future packet filtering; the in-flight
-        // decode can continue, but the epoch itself must be recorded —
-        // swallowing it here used to disable the seek gating entirely
-        // whenever the decoder was parked on a full output channel during
-        // fast scrubbing.
-        Ok(DecoderControl::SetSeekEpoch { epoch }) => {
-            *min_seek_epoch = epoch;
-            Ok(ControlPoll::Empty)
-        }
-        Ok(DecoderControl::FlushAndSync { reply_tx }) => {
-            let _ = reply_tx.send(Ok(()));
-            Ok(ControlPoll::Outcome(DecodeOutcome::Flushed))
-        }
-        Ok(DecoderControl::Shutdown) => Ok(ControlPoll::Outcome(DecodeOutcome::Shutdown)),
+        Ok(control) => Ok(handle_control(control, min_seek_epoch)),
         Err(TryRecvError::Empty) => Ok(ControlPoll::Empty),
         Err(TryRecvError::Disconnected) => Err(EngineError::ChannelDisconnected {
             channel: "decoder control channel",
@@ -325,36 +329,48 @@ fn poll_control(
     }
 }
 
-/// Sends a decoded frame while staying responsive to decoder controls.
-///
-/// The decoded-frame channels are bounded and their consumers can stop
-/// draining (the playback engine while seeking, the audio sink while its
-/// ring is full), so a blocking send can park this worker indefinitely and
-/// hide the very `FlushAndSync` that `EngineRuntime::seek` blocks on from
-/// the caller's thread. Poll the control channel while waiting for
-/// capacity instead.
+fn handle_control(control: DecoderControl, min_seek_epoch: &mut u64) -> ControlPoll {
+    match control {
+        DecoderControl::SetSource { options, .. } => {
+            ControlPoll::Outcome(DecodeOutcome::SourceChanged(options))
+        }
+        DecoderControl::Flush => ControlPoll::Outcome(DecodeOutcome::Flushed),
+        // Epoch updates only affect future packet filtering. Remember them
+        // even while a full output channel has the decoder parked.
+        DecoderControl::SetSeekEpoch { epoch } => {
+            *min_seek_epoch = epoch;
+            ControlPoll::Empty
+        }
+        DecoderControl::FlushAndSync { reply_tx } => {
+            let _ = reply_tx.send(Ok(()));
+            ControlPoll::Outcome(DecodeOutcome::Flushed)
+        }
+        DecoderControl::Shutdown => ControlPoll::Outcome(DecodeOutcome::Shutdown),
+    }
+}
+
+/// Wait for output capacity or a control, with priority for an already
+/// pending flush. The consumer can stop draining this queue during a seek.
 fn send_frame_with_control<T>(
     control_rx: &Receiver<DecoderControl>,
     min_seek_epoch: &mut u64,
     frame_tx: &Sender<T>,
-    mut frame: T,
+    frame: T,
     output_channel: &'static str,
 ) -> Result<DecodeOutcome> {
     loop {
-        match frame_tx.try_send(frame) {
-            Ok(()) => return Ok(DecodeOutcome::Continue),
-            Err(TrySendError::Full(returned)) => {
-                frame = returned;
-                match poll_control(control_rx, min_seek_epoch)? {
-                    ControlPoll::Empty => {}
-                    ControlPoll::Outcome(outcome) => return Ok(outcome),
+        crossbeam_channel::select_biased! {
+            recv(control_rx) -> command => {
+                let control = command.map_err(|_| EngineError::ChannelDisconnected {
+                    channel: "decoder control channel",
+                })?;
+                if let ControlPoll::Outcome(outcome) = handle_control(control, min_seek_epoch) {
+                    return Ok(outcome);
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(EngineError::ChannelDisconnected {
-                    channel: output_channel,
-                });
+            send(frame_tx, frame) -> result => {
+                return result.map(|()| DecodeOutcome::Continue)
+                    .map_err(|_| EngineError::ChannelDisconnected { channel: output_channel });
             }
         }
     }
@@ -571,7 +587,7 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
         control_rx: Receiver<DecoderControl>,
         frame_tx: Sender<DecodedAudioFrame>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| audio_backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, AudioStreamDecoderState> = HashMap::new();
@@ -636,10 +652,10 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
                     }
                 }
                 stream_decoders.clear();
-                match outcome {
-                    DecodeOutcome::Continue | DecodeOutcome::Flushed => continue,
-                    DecodeOutcome::Shutdown => return Ok(()),
+                if outcome.finish(&mut stream_decoders, &mut current_options) {
+                    return Ok(());
                 }
+                continue;
             }
 
             if packet.stream_kind != StreamKind::Audio {
@@ -691,9 +707,11 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
             };
 
             match stream_decoder.decode_packet(&packet, &frame_tx, &control_rx, &mut min_seek_epoch) {
-                Ok(DecodeOutcome::Continue) => {}
-                Ok(DecodeOutcome::Flushed) => stream_decoders.clear(),
-                Ok(DecodeOutcome::Shutdown) => return Ok(()),
+                Ok(outcome) => {
+                    if outcome.finish(&mut stream_decoders, &mut current_options) {
+                        return Ok(());
+                    }
+                }
                 Err(EngineError::ChannelDisconnected { .. }) => return Ok(()),
                 Err(err) => {
                     decode_errors.report(&format!(
@@ -927,7 +945,6 @@ impl VideoStreamDecoderState {
         convert_to_yuv420p: bool,
         wait_for_eof: bool,
     ) -> Result<DecodeOutcome> {
-        let mut decoded = ffmpeg::frame::Video::empty();
         loop {
             // Poll controls per frame, not just per packet: a flush must not
             // wait for the rest of a multi-frame packet (large keyframes can
@@ -936,10 +953,11 @@ impl VideoStreamDecoderState {
                 ControlPoll::Empty => {}
                 ControlPoll::Outcome(outcome) => return Ok(outcome),
             }
+            let mut decoded = ffmpeg::frame::Video::empty();
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
                     let output_frame =
-                        self.build_decoded_frame(&decoded, packet, convert_to_yuv420p)?;
+                        self.build_decoded_frame(decoded, packet, convert_to_yuv420p)?;
                     match send_frame_with_control(
                         control_rx,
                         min_seek_epoch,
@@ -973,27 +991,25 @@ impl VideoStreamDecoderState {
 
     fn build_decoded_frame(
         &mut self,
-        frame: &ffmpeg::frame::Video,
+        frame: ffmpeg::frame::Video,
         packet: &DemuxedPacket,
         convert_to_yuv420p: bool,
     ) -> Result<DecodedVideoFrame> {
-        let mut converted = None;
-        let mut pixel_format = map_pixel_format(frame.format());
-        if pixel_format.is_none() && convert_to_yuv420p {
-            converted = Some(self.convert_frame_to_yuv420p(frame)?);
-            if let Some(converted_frame) = converted.as_ref() {
-                pixel_format = map_pixel_format(converted_frame.format());
-            }
-        }
-        let Some(pixel_format) = pixel_format else {
+        // swscale drops side data. Capture it before moving the source.
+        let hdr_metadata = parse_hdr_metadata(&frame);
+        let source_frame = if convert_to_yuv420p && map_pixel_format(frame.format()).is_none() {
+            self.convert_frame_to_yuv420p(&frame)?
+        } else {
+            frame
+        };
+        let Some(pixel_format) = map_pixel_format(source_frame.format()) else {
             return Err(backend_error(format!(
                 "unsupported decoded pixel format {:?} for stream {}",
-                frame.format(),
+                source_frame.format(),
                 packet.stream_index
             )));
         };
 
-        let source_frame = converted.as_ref().unwrap_or(frame);
         let width = source_frame.width();
         let height = source_frame.height();
         let color_space = map_color_space(source_frame.color_space());
@@ -1007,7 +1023,7 @@ impl VideoStreamDecoderState {
             .or(packet.pts)
             .unwrap_or(MediaTime::ZERO);
         let duration = packet.duration;
-        let planes = copy_video_planes(source_frame, pixel_format)?;
+        let planes = video_planes(source_frame, pixel_format)?;
 
         let mut decoded = DecodedVideoFrame::new(
             packet.stream_index,
@@ -1022,11 +1038,7 @@ impl VideoStreamDecoderState {
             sample_aspect_ratio,
             planes,
         );
-        // Side data is read from the original frame: the scaler output drops
-        // it, so reading from `source_frame` would lose it on converted
-        // frames.
-        decoded.hdr_metadata = parse_hdr_metadata(frame);
-
+        decoded.hdr_metadata = hdr_metadata;
         Ok(decoded)
     }
 
@@ -1510,21 +1522,53 @@ fn ffmpeg_packet_from_demuxed(
     Ok(ff_packet)
 }
 
-fn copy_video_planes(
-    frame: &ffmpeg::frame::Video,
+// A reference-counted AVFrame returned by receive_frame (or owned scaler
+// output) holds every plane until the last reader is done, even across a
+// seek, decoder shutdown or dropped frame. Never clone Video itself: that
+// would allocate another frame and copy all of its pixels.
+#[cfg(feature = "shared-frames")]
+struct FramePlane(Arc<ffmpeg::frame::Video>, usize);
+
+#[cfg(feature = "shared-frames")]
+impl AsRef<[u8]> for FramePlane {
+    fn as_ref(&self) -> &[u8] {
+        self.0.data(self.1)
+    }
+}
+
+fn video_planes(
+    frame: ffmpeg::frame::Video,
     pixel_format: VideoPixelFormat,
 ) -> Result<VideoPlanes> {
-    match pixel_format {
-        VideoPixelFormat::Yuv420p => Ok(VideoPlanes::Yuv420p {
-            y: VideoPlane::from_bytes(frame.data(0).to_vec(), frame.stride(0)),
-            u: VideoPlane::from_bytes(frame.data(1).to_vec(), frame.stride(1)),
-            v: VideoPlane::from_bytes(frame.data(2).to_vec(), frame.stride(2)),
-        }),
-        VideoPixelFormat::Nv12 => Ok(VideoPlanes::Nv12 {
-            y: VideoPlane::from_bytes(frame.data(0).to_vec(), frame.stride(0)),
-            uv: VideoPlane::from_bytes(frame.data(1).to_vec(), frame.stride(1)),
-        }),
+    let count = match pixel_format {
+        VideoPixelFormat::Yuv420p => 3,
+        VideoPixelFormat::Nv12 => 2,
+    };
+    // ffmpeg-next casts a signed linesize to usize. Never form a slice from
+    // a negative stride: Photon expects top-to-bottom planes.
+    if frame.planes() < count || (0..count).any(|i| frame.stride(i) > i32::MAX as usize) {
+        return Err(backend_error("invalid video plane layout".into()));
     }
+    #[cfg(feature = "shared-frames")]
+    let frame = Arc::new(frame);
+    let plane = |index| VideoPlane {
+        stride: frame.stride(index),
+        #[cfg(feature = "shared-frames")]
+        bytes: bytes::Bytes::from_owner(FramePlane(frame.clone(), index)),
+        #[cfg(not(feature = "shared-frames"))]
+        bytes: Arc::from(frame.data(index)),
+    };
+    Ok(match pixel_format {
+        VideoPixelFormat::Yuv420p => VideoPlanes::Yuv420p {
+            y: plane(0),
+            u: plane(1),
+            v: plane(2),
+        },
+        VideoPixelFormat::Nv12 => VideoPlanes::Nv12 {
+            y: plane(0),
+            uv: plane(1),
+        },
+    })
 }
 
 fn collect_interleaved_f32_samples(frame: &ffmpeg::frame::Audio) -> Result<Vec<f32>> {
@@ -1831,7 +1875,7 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
         control_rx: Receiver<DecoderControl>,
         cue_tx: Sender<DecodedSubtitleCue>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| subtitle_backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, SubtitleStreamDecoderState> = HashMap::new();
@@ -2310,9 +2354,66 @@ fn merge_bitmaps(mut bitmaps: Vec<SubtitleBitmap>) -> Option<SubtitleBitmap> {
 }
 
 #[cfg(test)]
+mod planes;
+
+#[cfg(test)]
 mod idle_tests {
     use super::*;
     use crossbeam_channel::bounded;
+
+    #[test]
+    fn source_change_during_a_blocked_send_keeps_new_options() {
+        let (tx, rx) = bounded(1);
+        let (output, _frames) = bounded(0);
+        let mut options = Arc::new(SourceOptions::default());
+        let next = Arc::new(SourceOptions::default().with_timeout(Duration::from_secs(3)));
+        tx.send(DecoderControl::SetSource {
+            source_uri: "second".into(),
+            options: next.clone(),
+        })
+        .unwrap();
+        let outcome = send_frame_with_control(&rx, &mut 0, &output, 99, "test").unwrap();
+        assert!(!outcome.finish(&mut HashMap::<DecoderKey, ()>::new(), &mut options));
+        assert!(Arc::ptr_eq(&next, &options));
+    }
+
+    #[test]
+    fn flush_preempts_an_available_frame_slot_and_preserves_the_epoch() {
+        let (tx, rx) = bounded(2);
+        let (output, frames) = bounded(1);
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(DecoderControl::SetSeekEpoch { epoch: 7 }).unwrap();
+        tx.send(DecoderControl::FlushAndSync { reply_tx }).unwrap();
+        let mut epoch = 0;
+        let result = send_frame_with_control(&rx, &mut epoch, &output, 99, "test").unwrap();
+        assert!(matches!(result, DecodeOutcome::Flushed));
+        assert_eq!(epoch, 7);
+        assert!(frames.is_empty());
+        reply_rx.try_recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_parked_decoder_wakes_for_output_capacity_or_shutdown() {
+        for shutdown in [false, true] {
+            let (tx, rx) = bounded(1);
+            let (output, frames) = bounded(1);
+            output.send(1).unwrap();
+            let worker = thread::spawn(move || {
+                let mut epoch = 0;
+                send_frame_with_control(&rx, &mut epoch, &output, 2, "test").unwrap()
+            });
+            if shutdown {
+                tx.send(DecoderControl::Shutdown).unwrap();
+                assert!(matches!(worker.join().unwrap(), DecodeOutcome::Shutdown));
+                assert_eq!(frames.try_recv().unwrap(), 1);
+                assert!(frames.is_empty());
+            } else {
+                assert_eq!(frames.try_recv().unwrap(), 1);
+                assert_eq!(frames.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+                assert!(matches!(worker.join().unwrap(), DecodeOutcome::Continue));
+            }
+        }
+    }
 
     #[test]
     fn control_wakes_an_idle_decoder_without_packets() {

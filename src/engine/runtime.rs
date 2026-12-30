@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, select_biased};
 
 use crate::{
     audio::{AudioFrameSink, AudioSinkControl, NullAudioSink, run_audio_sink_loop},
@@ -1286,13 +1286,14 @@ impl EngineControl {
             source_uri: source_uri.clone(),
             options,
         })?;
-        // The scheduler only accepts cues tagged with the current source, so
-        // cues still in flight from the previous source are dropped by the
-        // scheduler itself rather than racing this reset.
-        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri })?;
         self.flush_video_decoder()?;
         self.flush_audio_decoder()?;
         self.flush_subtitle_decoder()?;
+        // Track switches may keep the same URI. Drain the old cue queue
+        // while its producer is stopped, before starting the new demuxer.
+        let (reply_tx, reply_rx) = bounded(1);
+        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri, reply_tx })?;
+        wait_for_flush_reply(reply_rx, "subtitle scheduler control")?;
         self.flush_audio_sink()?;
         // Drain frames of the previous source AFTER the decoder flushes and
         // BEFORE the demuxer is told to load: every stage is idle here, so
@@ -1904,7 +1905,7 @@ fn run_demux_dispatch_loop(
 
     loop {
         if packets_open {
-            select! {
+            select_biased! {
                 recv(control_rx) -> control => {
                     match control {
                         Ok(control) => {
@@ -1988,32 +1989,25 @@ enum DispatchControlOutcome {
 
 fn forward_dispatch_packet(
     packet_tx: &Sender<DemuxedPacket>,
-    mut packet: DemuxedPacket,
+    packet: DemuxedPacket,
     current_source: &mut Option<Arc<str>>,
     packet_rx: &Receiver<DemuxedPacket>,
     control_rx: &Receiver<DemuxDispatchControl>,
 ) -> Result<bool> {
-    loop {
-        match control_rx.try_recv() {
-            Ok(control) => match apply_dispatch_control(control, current_source, packet_rx) {
-                DispatchControlOutcome::DropInFlight => return Ok(false),
-                DispatchControlOutcome::Shutdown => return Ok(true),
-            },
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Ok(true),
-        }
-
-        if let Some(source_uri) = current_source.as_ref() {
-            if packet.source_uri.as_ref() != source_uri.as_ref() {
-                return Ok(false);
-            }
-        }
-
-        match packet_tx.send_timeout(packet, Duration::from_millis(2)) {
-            Ok(()) => return Ok(false),
-            Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => packet = returned,
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Ok(false),
-        }
+    if current_source.as_ref().is_some_and(|uri| packet.source_uri != *uri) {
+        return Ok(false);
+    }
+    // The decoder may stop consuming packets during a seek. A flush must
+    // interrupt the blocked send immediately and drop the in-flight packet.
+    select_biased! {
+        recv(control_rx) -> control => Ok(match control {
+            Ok(command) => matches!(
+                apply_dispatch_control(command, current_source, packet_rx),
+                DispatchControlOutcome::Shutdown
+            ),
+            Err(_) => true,
+        }),
+        send(packet_tx, packet) -> _ => Ok(false),
     }
 }
 
@@ -2076,6 +2070,35 @@ mod tests {
         AbrDecision, EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig,
         ThroughputEstimator, abr_decision,
     };
+
+    #[test]
+    fn dispatch_flush_discards_a_blocked_packet() {
+        use super::{DemuxDispatchControl, forward_dispatch_packet};
+        use crossbeam_channel::bounded;
+        let (control_tx, control_rx) = bounded(1);
+        let (reply_tx, reply_rx) = bounded(1);
+        let (_input_tx, input_rx) = bounded(1);
+        let (output_tx, output_rx) = bounded(0);
+        let worker = thread::spawn(move || {
+            let packet = DemuxedPacket {
+                base: crate::core::Base::new(),
+                source_uri: "first".into(),
+                stream_kind: StreamKind::Video,
+                stream_index: 0,
+                pts: None,
+                dts: None,
+                duration: None,
+                payload: vec![1],
+                end_of_stream: false,
+                seek_epoch: 0,
+            };
+            forward_dispatch_packet(&output_tx, packet, &mut None, &input_rx, &control_rx)
+        });
+        control_tx.send(DemuxDispatchControl::Flush { reply_tx }).unwrap();
+        reply_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(!worker.join().unwrap().unwrap());
+        assert!(output_rx.is_empty());
+    }
 
     #[derive(Debug, Default)]
     struct ProbeDemuxer;
