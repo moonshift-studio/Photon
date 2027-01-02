@@ -9,7 +9,7 @@ use std::{
 };
 
 use crossbeam_channel::{
-    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, select,
+    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, select_biased,
 };
 
 use crate::{
@@ -1289,13 +1289,14 @@ impl EngineControl {
             source_uri: source_uri.clone(),
             options,
         })?;
-        // The scheduler only accepts cues tagged with the current source, so
-        // cues still in flight from the previous source are dropped by the
-        // scheduler itself rather than racing this reset.
-        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri })?;
         self.flush_video_decoder()?;
         self.flush_audio_decoder()?;
         self.flush_subtitle_decoder()?;
+        // Track switches may keep the same URI. Drain the old cue queue
+        // while its producer is stopped, before starting the new demuxer.
+        let (reply_tx, reply_rx) = bounded(1);
+        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri, reply_tx })?;
+        wait_for_flush_reply(reply_rx, "subtitle scheduler control")?;
         self.flush_audio_sink()?;
         // Drain frames of the previous source AFTER the decoder flushes and
         // BEFORE the demuxer is told to load: every stage is idle here, so
@@ -2215,7 +2216,7 @@ fn run_demux_dispatch_loop(
         let retry = queues.has_staged();
 
         if can_pull && !retry {
-            select! {
+            select_biased! {
                 recv(control_rx) -> control => match control {
                     Ok(control) => {
                         if handle_dispatch_control(
@@ -2241,7 +2242,7 @@ fn run_demux_dispatch_loop(
                 },
             }
         } else if can_pull {
-            select! {
+            select_biased! {
                 recv(control_rx) -> control => match control {
                     Ok(control) => {
                         if handle_dispatch_control(
@@ -2335,6 +2336,38 @@ mod tests {
         AbrDecision, EngineRuntime, PipelineBackends, PipelineStats, RuntimeConfig,
         ThroughputEstimator, abr_decision,
     };
+
+    #[test]
+    fn dispatch_flush_discards_a_blocked_packet() {
+        let mut harness = DispatchHarness::start(1, 0, 1);
+        let source = "https://example.invalid/episode.mkv";
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Video, 1, source))
+            .expect("video packet should queue");
+        // Let the worker pull the packet into its staging queue; the
+        // zero-capacity video pipe means it can never be forwarded.
+        thread::sleep(Duration::from_millis(20));
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        harness
+            .control_tx
+            .send(super::DemuxDispatchControl::Flush { reply_tx })
+            .expect("flush control should send");
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flush should be answered")
+            .expect("flush should succeed");
+
+        assert!(
+            harness
+                .video_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "blocked packet must be discarded by flush"
+        );
+        harness.shutdown();
+    }
 
     #[derive(Debug, Default)]
     struct ProbeDemuxer;
