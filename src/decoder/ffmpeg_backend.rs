@@ -1466,7 +1466,23 @@ impl AudioStreamDecoderState {
             ));
         };
 
-        let mut converted = ffmpeg::frame::Audio::empty();
+        // `resampler.run` sizes an empty output frame by the *input* sample
+        // count. When the output rate is higher than the source rate (e.g.
+        // 48 kHz AAC on a 96 kHz output device) that capacity holds only half
+        // of the converted samples; swr keeps the rest in its internal
+        // buffer, so every emitted chunk covers a fraction of the source
+        // duration and the audio ring drains dry even while packets keep
+        // arriving. Allocate the converted frame for the rate change plus a
+        // margin for the resampler's internal filter delay.
+        let expected_samples = (frame.samples() as u64)
+            .saturating_mul(u64::from(target_rate))
+            .div_ceil(u64::from(source_rate));
+        let output_capacity = usize::try_from(expected_samples)
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(target_rate / 10).unwrap_or(0))
+            .saturating_add(64);
+        let mut converted =
+            ffmpeg::frame::Audio::new(target_format, output_capacity, target_layout);
         resampler.run(frame, &mut converted).map_err(|err| {
             audio_backend_error(format!(
                 "failed to convert decoded frame to F32 planar: {err}"
@@ -2459,5 +2475,82 @@ mod tests {
         // fully transparent pixel stays transparent.
         assert_eq!(&merged.rgba[0..4], &[1, 2, 3, 255]);
         assert_eq!(&merged.rgba[2 * 4..3 * 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn resampler_emits_full_rate_converted_chunks() {
+        use ffmpeg::ChannelLayout;
+        use ffmpeg::format::Sample;
+        use ffmpeg::format::sample::Type;
+
+        use super::AudioStreamDecoderState;
+        use crate::demuxer::SourceOptions;
+
+        // A 48 kHz source decoded for a 96 kHz output device: every input
+        // frame must yield about twice as many output samples.
+        // `resampler.run` sizes an empty output frame from the input sample
+        // count, which silently halved each chunk and starved the audio
+        // clock in real playback.
+        let dir = std::env::temp_dir().join("mpe_resample_test");
+        std::fs::create_dir_all(&dir).expect("temp dir should be creatable");
+        let path = dir.join("tone48k.wav");
+        let sample_rate: u32 = 48_000;
+        let channels: u16 = 2;
+        let frames: u32 = sample_rate;
+        let data_len = frames * u32::from(channels) * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        std::fs::write(&path, &wav).expect("wav fixture should write");
+
+        let uri: Arc<str> = Arc::from(path.to_string_lossy().into_owned());
+        let mut state = AudioStreamDecoderState::open(
+            uri,
+            0,
+            None,
+            Some(96_000),
+            None,
+            &SourceOptions::default(),
+        )
+        .expect("audio decoder state should open");
+
+        let input_format = Sample::F32(Type::Planar);
+        let mut total_out = 0usize;
+        for _ in 0..10 {
+            let mut frame = ffmpeg::frame::Audio::new(input_format, 1024, ChannelLayout::STEREO);
+            frame.set_rate(48_000);
+            for plane in 0..2 {
+                for sample in frame.plane_mut::<f32>(plane).iter_mut() {
+                    *sample = 0.25;
+                }
+            }
+            let converted = state
+                .convert_to_f32_planar(&frame)
+                .expect("conversion should succeed");
+            assert_eq!(converted.rate(), 96_000);
+            assert_eq!(converted.channels(), 2);
+            assert_eq!(converted.format(), input_format);
+            assert!(
+                converted.samples() > 1024,
+                "output truncated to the input sample count: {}",
+                converted.samples()
+            );
+            total_out += converted.samples();
+        }
+        assert!(
+            total_out >= 10 * 2048 - 256,
+            "expected ~2048 output samples per 1024 input samples, got {total_out}"
+        );
     }
 }

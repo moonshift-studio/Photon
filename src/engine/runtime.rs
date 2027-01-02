@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -7,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded, select,
+};
 
 use crate::{
     audio::{AudioFrameSink, AudioSinkControl, NullAudioSink, run_audio_sink_loop},
@@ -1886,7 +1889,276 @@ fn collect_join(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Retry interval for staged packets while a downstream pipe is full.
+///
+/// crossbeam channels do not signal when a full pipe gains space, so the
+/// dispatch worker re-attempts its staged sends on this timer while also
+/// watching the control channel.
+const DISPATCH_RETRY_WAIT: Duration = Duration::from_millis(2);
+
+/// Staging depth multipliers, relative to the demux channel capacity.
+///
+/// Audio and subtitle queues only absorb the short race between the demuxer
+/// and a busy decoder, so they match the demux channel depth. The video queue
+/// is much deeper: while the video pipe is backpressured the worker keeps
+/// reading the interleaved source to reach audio packets, parking the video
+/// packets that sit in between here. Those span at most the audio lookahead
+/// (audio ring, decoded-audio queue and audio packet queue — a few hundred
+/// chunks) divided by the stream's audio-packet-to-video-packet ratio; the
+/// larger multiplier leaves headroom for high frame rates and short audio
+/// packets.
+const DISPATCH_AUDIO_PENDING_FACTOR: usize = 1;
+const DISPATCH_SUBTITLE_PENDING_FACTOR: usize = 1;
+const DISPATCH_VIDEO_PENDING_FACTOR: usize = 32;
+
+/// Per-stream-kind staging queues for the demux dispatch worker.
+///
+/// Backpressure on one stream kind must never stop the worker from routing
+/// the other kinds. When the video decoder is blocked (its decoded-frame
+/// queue waits on the pacing engine, for example while the audio clock is
+/// held after an underrun), parking on the full video packet channel would
+/// also park the audio packets queued behind that video packet in the shared
+/// demux channel. The audio ring would stay empty, the clock would stay
+/// frozen, and the engine would never consume another video frame — a
+/// permanent freeze that only a seek flush recovers from. Staging each kind
+/// independently lets audio and subtitle packets keep flowing while the
+/// video pipe drains at its own pace.
+struct DispatchQueues {
+    video: VecDeque<DemuxedPacket>,
+    audio: VecDeque<DemuxedPacket>,
+    subtitle: VecDeque<DemuxedPacket>,
+    /// A demuxed packet whose kind's staging queue is already at its limit.
+    /// It keeps its place at the head of that kind's stream and pauses
+    /// reading the shared channel until the queue drains.
+    deferred: Option<DemuxedPacket>,
+    /// End-of-stream marker waiting to be broadcast to every decoder pipe
+    /// after each pipe's staged packets have been routed, so every decoder
+    /// flushes its delayed tail in stream order.
+    eof: Option<EofBroadcast>,
+    video_limit: usize,
+    audio_limit: usize,
+    subtitle_limit: usize,
+}
+
+struct EofBroadcast {
+    marker: DemuxedPacket,
+    video_pending: bool,
+    audio_pending: bool,
+    subtitle_pending: bool,
+}
+
+impl DispatchQueues {
+    fn new(demux_capacity: usize) -> Self {
+        Self {
+            video: VecDeque::new(),
+            audio: VecDeque::new(),
+            subtitle: VecDeque::new(),
+            deferred: None,
+            eof: None,
+            video_limit: demux_capacity
+                .saturating_mul(DISPATCH_VIDEO_PENDING_FACTOR)
+                .max(1),
+            audio_limit: demux_capacity
+                .saturating_mul(DISPATCH_AUDIO_PENDING_FACTOR)
+                .max(1),
+            subtitle_limit: demux_capacity
+                .saturating_mul(DISPATCH_SUBTITLE_PENDING_FACTOR)
+                .max(1),
+        }
+    }
+
+    /// Whether the worker may pull another packet from the shared demux
+    /// channel without disturbing stream order.
+    fn can_pull(&self) -> bool {
+        self.deferred.is_none() && self.eof.is_none()
+    }
+
+    fn has_staged(&self) -> bool {
+        !self.video.is_empty()
+            || !self.audio.is_empty()
+            || !self.subtitle.is_empty()
+            || self.deferred.is_some()
+            || self.eof.is_some()
+    }
+
+    fn fits(&self, kind: StreamKind) -> bool {
+        match kind {
+            StreamKind::Video => self.video.len() < self.video_limit,
+            StreamKind::Audio => self.audio.len() < self.audio_limit,
+            StreamKind::Subtitle => self.subtitle.len() < self.subtitle_limit,
+        }
+    }
+
+    fn stage(&mut self, packet: DemuxedPacket) {
+        if !self.fits(packet.stream_kind) {
+            self.deferred = Some(packet);
+            return;
+        }
+        match packet.stream_kind {
+            StreamKind::Video => self.video.push_back(packet),
+            StreamKind::Audio => self.audio.push_back(packet),
+            StreamKind::Subtitle => self.subtitle.push_back(packet),
+        }
+    }
+
+    fn begin_eof(&mut self, marker: DemuxedPacket) {
+        self.eof = Some(EofBroadcast {
+            marker,
+            video_pending: true,
+            audio_pending: true,
+            subtitle_pending: true,
+        });
+    }
+
+    /// Moves every staged packet that fits into its stream's packet channel.
+    fn flush(
+        &mut self,
+        video_tx: &Sender<DemuxedPacket>,
+        audio_tx: &Sender<DemuxedPacket>,
+        subtitle_tx: &Sender<DemuxedPacket>,
+    ) {
+        drain_staged(&mut self.video, video_tx);
+        drain_staged(&mut self.audio, audio_tx);
+        drain_staged(&mut self.subtitle, subtitle_tx);
+
+        // Once its kind's queue has room, the deferred packet rejoins the
+        // tail of that queue so it stays ordered after the packets staged
+        // before it.
+        if let Some(packet) = &self.deferred {
+            if self.fits(packet.stream_kind) {
+                if let Some(packet) = self.deferred.take() {
+                    match packet.stream_kind {
+                        StreamKind::Video => self.video.push_back(packet),
+                        StreamKind::Audio => self.audio.push_back(packet),
+                        StreamKind::Subtitle => self.subtitle.push_back(packet),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Routes the end-of-stream marker to each decoder pipe whose staged
+    /// packets have all been handed off.
+    fn flush_eof(
+        &mut self,
+        video_tx: &Sender<DemuxedPacket>,
+        audio_tx: &Sender<DemuxedPacket>,
+        subtitle_tx: &Sender<DemuxedPacket>,
+    ) {
+        let Some(eof) = self.eof.as_mut() else {
+            return;
+        };
+        if eof.video_pending
+            && self.video.is_empty()
+            && try_dispatch(video_tx, eof.marker.clone())
+        {
+            eof.video_pending = false;
+        }
+        if eof.audio_pending
+            && self.audio.is_empty()
+            && try_dispatch(audio_tx, eof.marker.clone())
+        {
+            eof.audio_pending = false;
+        }
+        if eof.subtitle_pending
+            && self.subtitle.is_empty()
+            && try_dispatch(subtitle_tx, eof.marker.clone())
+        {
+            eof.subtitle_pending = false;
+        }
+        if !eof.video_pending && !eof.audio_pending && !eof.subtitle_pending {
+            self.eof = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.video.clear();
+        self.audio.clear();
+        self.subtitle.clear();
+        self.deferred = None;
+        self.eof = None;
+    }
+}
+
+fn drain_staged(queue: &mut VecDeque<DemuxedPacket>, packet_tx: &Sender<DemuxedPacket>) {
+    while let Some(packet) = queue.pop_front() {
+        match packet_tx.try_send(packet) {
+            Ok(()) => {}
+            Err(TrySendError::Full(packet)) => {
+                queue.push_front(packet);
+                break;
+            }
+            // Receiver dropped: the pipe is gone, discard what is left.
+            Err(TrySendError::Disconnected(_)) => {
+                queue.clear();
+                break;
+            }
+        }
+    }
+}
+
+/// One non-blocking send attempt. A disconnected receiver counts as sent so a
+/// torn-down pipe never pins the end-of-stream broadcast forever.
+fn try_dispatch(packet_tx: &Sender<DemuxedPacket>, packet: DemuxedPacket) -> bool {
+    match packet_tx.try_send(packet) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => true,
+        Err(TrySendError::Full(_)) => false,
+    }
+}
+
+fn stage_demux_packet(
+    packet: DemuxedPacket,
+    current_source: &Option<Arc<str>>,
+    queues: &mut DispatchQueues,
+    source_throughput: &SourceThroughput,
+    start: Instant,
+) {
+    // Packets from a superseded source can still be in flight after a switch.
+    if let Some(source_uri) = current_source.as_ref() {
+        if packet.source_uri.as_ref() != source_uri.as_ref() {
+            return;
+        }
+    }
+    if packet.end_of_stream {
+        queues.begin_eof(packet);
+        return;
+    }
+    source_throughput.record(start.elapsed().as_secs_f64(), packet.payload.len());
+    queues.stage(packet);
+}
+
+/// Handles a dispatch control command and drops staged packets so post-flush
+/// decoders never see stale data. Returns `true` on shutdown.
+fn handle_dispatch_control(
+    control: DemuxDispatchControl,
+    current_source: &mut Option<Arc<str>>,
+    packet_rx: &Receiver<DemuxedPacket>,
+    queues: &mut DispatchQueues,
+) -> bool {
+    queues.clear();
+    match control {
+        DemuxDispatchControl::SetSource {
+            source_uri,
+            reply_tx,
+        } => {
+            *current_source = Some(source_uri);
+            drain_demux_packets(packet_rx);
+            let _ = reply_tx.send(Ok(()));
+            false
+        }
+        DemuxDispatchControl::Flush { reply_tx } => {
+            drain_demux_packets(packet_rx);
+            let _ = reply_tx.send(Ok(()));
+            false
+        }
+        DemuxDispatchControl::Shutdown { reply_tx } => {
+            drain_demux_packets(packet_rx);
+            let _ = reply_tx.send(Ok(()));
+            true
+        }
+    }
+}
+
 fn run_demux_dispatch_loop(
     packet_rx: Receiver<DemuxedPacket>,
     video_packet_tx: Sender<DemuxedPacket>,
@@ -1901,146 +2173,133 @@ fn run_demux_dispatch_loop(
     // runtime still needs control round-trips (source switches, shutdown
     // replies) answered until it explicitly shuts this worker down.
     let mut packets_open = true;
+    let mut queues = DispatchQueues::new(packet_rx.capacity().unwrap_or(64));
 
     loop {
-        if packets_open {
-            select! {
-                recv(control_rx) -> control => {
-                    match control {
-                        Ok(control) => {
-                            if matches!(
-                                apply_dispatch_control(control, &mut current_source, &packet_rx),
-                                DispatchControlOutcome::Shutdown
-                            ) {
-                                return Ok(());
-                            }
-                        }
-                        Err(_) => return Ok(()),
-                    }
+        // Controls take priority: a source switch or flush must drop staged
+        // packets before its reply lets the runtime flush the decoders.
+        match control_rx.try_recv() {
+            Ok(control) => {
+                if handle_dispatch_control(control, &mut current_source, &packet_rx, &mut queues) {
+                    return Ok(());
                 }
-                recv(packet_rx) -> packet => {
-                    let packet = match packet {
-                        Ok(packet) => packet,
-                        Err(_) => {
-                            packets_open = false;
-                            continue;
-                        }
-                    };
+                continue;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Ok(()),
+        }
 
-                    // EOF is broadcast to every decoder pipe so each one can
-                    // flush its delayed tail in order. The marker still sits
-                    // behind all real packets in the shared demux channel.
-                    if packet.end_of_stream {
-                        for packet_tx in [&video_packet_tx, &audio_packet_tx, &subtitle_packet_tx] {
-                            if forward_dispatch_packet(
-                                packet_tx,
-                                packet.clone(),
-                                &mut current_source,
-                                &packet_rx,
-                                &control_rx,
-                            )? {
-                                return Ok(());
-                            }
-                        }
-                        continue;
-                    }
+        queues.flush(&video_packet_tx, &audio_packet_tx, &subtitle_packet_tx);
+        queues.flush_eof(&video_packet_tx, &audio_packet_tx, &subtitle_packet_tx);
 
-                    source_throughput
-                        .record(start.elapsed().as_secs_f64(), packet.payload.len());
-
-                    let packet_tx = match packet.stream_kind {
-                        crate::core::StreamKind::Video => &video_packet_tx,
-                        crate::core::StreamKind::Audio => &audio_packet_tx,
-                        crate::core::StreamKind::Subtitle => &subtitle_packet_tx,
-                    };
-
-                    if forward_dispatch_packet(
-                        packet_tx,
+        // Pull one demuxed packet at a time while staging has room, then fall
+        // through to a wait: this keeps control latency low without spinning.
+        if packets_open && queues.can_pull() {
+            match packet_rx.try_recv() {
+                Ok(packet) => {
+                    stage_demux_packet(
                         packet,
+                        &current_source,
+                        &mut queues,
+                        &source_throughput,
+                        start,
+                    );
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => packets_open = false,
+            }
+        }
+
+        let can_pull = packets_open && queues.can_pull();
+        let retry = queues.has_staged();
+
+        if can_pull && !retry {
+            select! {
+                recv(control_rx) -> control => match control {
+                    Ok(control) => {
+                        if handle_dispatch_control(
+                            control,
+                            &mut current_source,
+                            &packet_rx,
+                            &mut queues,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                },
+                recv(packet_rx) -> packet => match packet {
+                    Ok(packet) => stage_demux_packet(
+                        packet,
+                        &current_source,
+                        &mut queues,
+                        &source_throughput,
+                        start,
+                    ),
+                    Err(_) => packets_open = false,
+                },
+            }
+        } else if can_pull {
+            select! {
+                recv(control_rx) -> control => match control {
+                    Ok(control) => {
+                        if handle_dispatch_control(
+                            control,
+                            &mut current_source,
+                            &packet_rx,
+                            &mut queues,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                },
+                recv(packet_rx) -> packet => match packet {
+                    Ok(packet) => stage_demux_packet(
+                        packet,
+                        &current_source,
+                        &mut queues,
+                        &source_throughput,
+                        start,
+                    ),
+                    Err(_) => packets_open = false,
+                },
+                default(DISPATCH_RETRY_WAIT) => {}
+            }
+        } else if retry {
+            // Staging is backed up or an EOF broadcast is pending: retry the
+            // sends on a timer while still answering controls promptly.
+            match control_rx.recv_timeout(DISPATCH_RETRY_WAIT) {
+                Ok(control) => {
+                    if handle_dispatch_control(
+                        control,
                         &mut current_source,
                         &packet_rx,
-                        &control_rx,
-                    )? {
+                        &mut queues,
+                    ) {
                         return Ok(());
                     }
                 }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         } else {
+            // Nothing staged and the demuxer channel is closed: only
+            // controls (source switches, shutdown) remain.
             match control_rx.recv() {
                 Ok(control) => {
-                    if matches!(
-                        apply_dispatch_control(control, &mut current_source, &packet_rx),
-                        DispatchControlOutcome::Shutdown
+                    if handle_dispatch_control(
+                        control,
+                        &mut current_source,
+                        &packet_rx,
+                        &mut queues,
                     ) {
                         return Ok(());
                     }
                 }
                 Err(_) => return Ok(()),
             }
-        }
-    }
-}
-
-enum DispatchControlOutcome {
-    DropInFlight,
-    Shutdown,
-}
-
-fn forward_dispatch_packet(
-    packet_tx: &Sender<DemuxedPacket>,
-    mut packet: DemuxedPacket,
-    current_source: &mut Option<Arc<str>>,
-    packet_rx: &Receiver<DemuxedPacket>,
-    control_rx: &Receiver<DemuxDispatchControl>,
-) -> Result<bool> {
-    loop {
-        match control_rx.try_recv() {
-            Ok(control) => match apply_dispatch_control(control, current_source, packet_rx) {
-                DispatchControlOutcome::DropInFlight => return Ok(false),
-                DispatchControlOutcome::Shutdown => return Ok(true),
-            },
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Ok(true),
-        }
-
-        if let Some(source_uri) = current_source.as_ref() {
-            if packet.source_uri.as_ref() != source_uri.as_ref() {
-                return Ok(false);
-            }
-        }
-
-        match packet_tx.send_timeout(packet, Duration::from_millis(2)) {
-            Ok(()) => return Ok(false),
-            Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => packet = returned,
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Ok(false),
-        }
-    }
-}
-
-fn apply_dispatch_control(
-    control: DemuxDispatchControl,
-    current_source: &mut Option<Arc<str>>,
-    packet_rx: &Receiver<DemuxedPacket>,
-) -> DispatchControlOutcome {
-    match control {
-        DemuxDispatchControl::SetSource {
-            source_uri,
-            reply_tx,
-        } => {
-            *current_source = Some(source_uri);
-            drain_demux_packets(packet_rx);
-            let _ = reply_tx.send(Ok(()));
-            DispatchControlOutcome::DropInFlight
-        }
-        DemuxDispatchControl::Flush { reply_tx } => {
-            drain_demux_packets(packet_rx);
-            let _ = reply_tx.send(Ok(()));
-            DispatchControlOutcome::DropInFlight
-        }
-        DemuxDispatchControl::Shutdown { reply_tx } => {
-            drain_demux_packets(packet_rx);
-            let _ = reply_tx.send(Ok(()));
-            DispatchControlOutcome::Shutdown
         }
     }
 }
@@ -3359,6 +3618,252 @@ mod tests {
             abr_decision(&variants, 7, 10_000_000.0, 0.8, 0.8, 1.3),
             AbrDecision::Switch(0)
         );
+    }
+
+    fn dispatch_test_packet(kind: StreamKind, seq: u8, source: &str) -> DemuxedPacket {
+        DemuxedPacket {
+            base: crate::core::Base::new(),
+            source_uri: Arc::from(source),
+            stream_kind: kind,
+            stream_index: match kind {
+                StreamKind::Video => 0,
+                StreamKind::Audio => 1,
+                StreamKind::Subtitle => 2,
+            },
+            pts: None,
+            dts: None,
+            duration: None,
+            payload: vec![seq],
+            end_of_stream: false,
+            seek_epoch: 0,
+        }
+    }
+
+    fn dispatch_test_eof(kind: StreamKind, source: &str) -> DemuxedPacket {
+        let mut packet = dispatch_test_packet(kind, 0, source);
+        packet.payload.clear();
+        packet.end_of_stream = true;
+        packet
+    }
+
+    struct DispatchHarness {
+        packet_tx: Sender<DemuxedPacket>,
+        control_tx: Sender<super::DemuxDispatchControl>,
+        video_rx: Receiver<DemuxedPacket>,
+        audio_rx: Receiver<DemuxedPacket>,
+        subtitle_rx: Receiver<DemuxedPacket>,
+        worker: Option<thread::JoinHandle<Result<()>>>,
+    }
+
+    impl DispatchHarness {
+        fn start(packet_capacity: usize, video_capacity: usize, audio_capacity: usize) -> Self {
+            let (packet_tx, packet_rx) = crossbeam_channel::bounded(packet_capacity);
+            let (video_tx, video_rx) = crossbeam_channel::bounded(video_capacity);
+            let (audio_tx, audio_rx) = crossbeam_channel::bounded(audio_capacity);
+            let (subtitle_tx, subtitle_rx) = crossbeam_channel::bounded(audio_capacity);
+            let (control_tx, control_rx) = crossbeam_channel::bounded(4);
+            let throughput = Arc::new(super::SourceThroughput::default());
+            let worker = thread::spawn(move || {
+                super::run_demux_dispatch_loop(
+                    packet_rx,
+                    video_tx,
+                    audio_tx,
+                    subtitle_tx,
+                    control_rx,
+                    throughput,
+                    std::time::Instant::now(),
+                )
+            });
+            Self {
+                packet_tx,
+                control_tx,
+                video_rx,
+                audio_rx,
+                subtitle_rx,
+                worker: Some(worker),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            self.control_tx
+                .send(super::DemuxDispatchControl::Shutdown { reply_tx })
+                .expect("shutdown control should send");
+            reply_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("shutdown should be acknowledged")
+                .expect("shutdown should succeed");
+            if let Some(worker) = self.worker.take() {
+                worker
+                    .join()
+                    .expect("dispatch worker should not panic")
+                    .expect("dispatch worker should stop cleanly");
+            }
+        }
+    }
+
+    impl Drop for DispatchHarness {
+        fn drop(&mut self) {
+            if self.worker.is_some() {
+                let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+                let _ = self
+                    .control_tx
+                    .try_send(super::DemuxDispatchControl::Shutdown { reply_tx });
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_routes_audio_while_video_pipe_is_full() {
+        // Reproduction of the permanent freeze: the video decoder stops
+        // consuming packets (its decoded queue waits on a frozen clock), so
+        // the video packet channel fills. Audio packets queued behind video
+        // in the shared demux stream must still reach the audio decoder, or
+        // the clock never gets the samples it needs to unfreeze.
+        let mut harness = DispatchHarness::start(16, 2, 8);
+        let source = "https://example.invalid/episode.mkv";
+
+        for seq in 0..4u8 {
+            harness
+                .packet_tx
+                .send(dispatch_test_packet(StreamKind::Video, seq, source))
+                .expect("video packet should queue");
+        }
+        for seq in 10..13u8 {
+            harness
+                .packet_tx
+                .send(dispatch_test_packet(StreamKind::Audio, seq, source))
+                .expect("audio packet should queue");
+        }
+
+        // Video channel is full and untouched; all audio still arrives.
+        for expected in 10..13u8 {
+            let packet = harness
+                .audio_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("audio packet must not be blocked behind the full video pipe");
+            assert_eq!(packet.stream_kind, StreamKind::Audio);
+            assert_eq!(packet.payload, vec![expected]);
+        }
+
+        // Staged video packets are delivered in order once the pipe drains.
+        for expected in 0..4u8 {
+            let packet = harness
+                .video_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("staged video packet should be delivered");
+            assert_eq!(packet.stream_kind, StreamKind::Video);
+            assert_eq!(packet.payload, vec![expected]);
+        }
+
+        harness.shutdown();
+    }
+
+    #[test]
+    fn dispatch_broadcasts_eof_after_each_kinds_staged_packets() {
+        let mut harness = DispatchHarness::start(16, 1, 4);
+        let source = "https://example.invalid/episode.mkv";
+
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Video, 0, source))
+            .expect("video packet should queue");
+        // Sits in staging because the video channel is full.
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Video, 1, source))
+            .expect("video packet should queue");
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Audio, 2, source))
+            .expect("audio packet should queue");
+        harness
+            .packet_tx
+            .send(dispatch_test_eof(StreamKind::Video, source))
+            .expect("eof marker should queue");
+
+        // The first video packet is already in flight; the second waits in
+        // staging. EOF for video must arrive only after both.
+        let first = harness
+            .video_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first video packet should arrive");
+        assert!(!first.end_of_stream);
+        assert_eq!(first.payload, vec![0]);
+
+        let second = harness
+            .video_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("staged video packet should arrive");
+        assert!(!second.end_of_stream);
+        assert_eq!(second.payload, vec![1]);
+
+        let eof_video = harness
+            .video_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("video eof should arrive after staged video");
+        assert!(eof_video.end_of_stream);
+
+        let audio = harness
+            .audio_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("audio packet should arrive before audio eof");
+        assert_eq!(audio.payload, vec![2]);
+        let eof_audio = harness
+            .audio_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("audio eof should arrive after audio");
+        assert!(eof_audio.end_of_stream);
+
+        let eof_subtitle = harness
+            .subtitle_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("subtitle eof should arrive");
+        assert!(eof_subtitle.end_of_stream);
+
+        harness.shutdown();
+    }
+
+    #[test]
+    fn dispatch_flush_drops_staged_packets() {
+        let mut harness = DispatchHarness::start(16, 1, 4);
+        let source = "https://example.invalid/episode.mkv";
+
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Video, 0, source))
+            .expect("video packet should queue");
+        harness
+            .packet_tx
+            .send(dispatch_test_packet(StreamKind::Video, 1, source))
+            .expect("video packet should queue");
+        // Let the worker pick up the staged packet before flushing.
+        thread::sleep(Duration::from_millis(20));
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        harness
+            .control_tx
+            .send(super::DemuxDispatchControl::Flush { reply_tx })
+            .expect("flush control should send");
+        reply_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("flush should be acknowledged")
+            .expect("flush should succeed");
+
+        let first = harness
+            .video_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("in-flight video packet should remain");
+        assert_eq!(first.payload, vec![0]);
+        assert!(
+            harness
+                .video_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "staged packet must be dropped by flush"
+        );
+
+        harness.shutdown();
     }
 }
 
